@@ -96,6 +96,21 @@ fn absoluteAttr(doc: *const Document, el: u32, name: []const u8) ?f32 {
     return if (px > 0) px else null;
 }
 
+/// A fill or stroke standing for context-fill or context-stroke: the paint with the style,
+/// bounding box, element and transform of the context element it came from.
+pub const ContextPaint = struct {
+    paint: style_mod.Paint,
+    style: *const Style,
+    bbox: ?Rect,
+    el: u32,
+    m: Matrix,
+};
+
+pub const PaintContext = struct {
+    fill: ?ContextPaint,
+    stroke: ?ContextPaint,
+};
+
 pub const Builder = struct {
     doc: *const Document,
     /// For the scratch path builder (paths are copied into the drawing's arena).
@@ -117,6 +132,8 @@ pub const Builder = struct {
     use_instances: u32 = 0,
     /// SVG documents inside <image> nest this deep at most (an image of itself recurses).
     image_depth: u32 = 0,
+    /// What context-fill and context-stroke mean here (inside a marker or a <use>).
+    context: ?PaintContext = null,
     reported: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn alloc(b: *Builder) std.mem.Allocator {
@@ -502,6 +519,13 @@ pub const Builder = struct {
         // A cycle reaches this same <use> again (directly or through its target's subtree).
         if (!try b.enter(el)) return;
         defer b.leave(el);
+        // The <use> is the context element of what it instances (its bounding box is
+        // needed only by paint servers).
+        const saved_context = b.context;
+        defer b.context = saved_context;
+        const use_box = if (s.fill == .url or s.stroke == .url) try b.bboxOf(el, s) else null;
+        const context: PaintContext = .{ .fill = b.contextPaint(s.fill, s, use_box, el, m), .stroke = b.contextPaint(s.stroke, s, use_box, el, m) };
+        b.context = context;
         const x = b.lengthAttr(el, "x", .x, s, 0);
         const y = b.lengthAttr(el, "y", .y, s, 0);
         const m2 = m.pre(Matrix.translate(x, y));
@@ -831,13 +855,13 @@ pub const Builder = struct {
         const bbox = path.bounds();
         for (s.paint_order) |item| switch (item) {
             .fill => if (s.visible) {
-                if (try b.paintFor(s.fill, s, bbox, el)) |paint| {
+                if (try b.paintFor(s.fill, s, bbox, el, m)) |paint| {
                     try b.d.add(.{ .fill = .{ .path = pi, .paint = paint, .opacity = s.fill_opacity, .transform = m } });
                 }
             },
             .stroke => if (s.visible) try b.strokePath(pi, path, s, bbox, el, m),
             .markers => switch (b.doc.tag(el)) {
-                .path, .line, .polyline, .polygon => try b.renderMarkers(path, s, m),
+                .path, .line, .polyline, .polygon => try b.renderMarkers(el, path, bbox, s, m),
                 else => {},
             },
         };
@@ -848,7 +872,7 @@ pub const Builder = struct {
         if (s.stroke == .none) return;
         const width = b.length(s.stroke_width, .other, s);
         if (!(width > 0)) return;
-        const paint = try b.paintFor(s.stroke, s, bbox, el) orelse return;
+        const paint = try b.paintFor(s.stroke, s, bbox, el, m) orelse return;
         var stroke: draw.Stroke = .{
             .width = width,
             .cap = s.stroke_linecap,
@@ -926,10 +950,48 @@ pub const Builder = struct {
 
     // ------------------------------------------------------------ paint servers
 
-    /// The paint for a fill or stroke, or null to draw nothing.
-    pub fn paintFor(b: *Builder, p: style_mod.Paint, s: *const Style, bbox: ?Rect, el: u32) Error!?draw.Paint {
+    /// A fill or stroke as the context paint for what's inside a marker or <use>: a context
+    /// paint itself resolves against the enclosing context now.
+    fn contextPaint(b: *Builder, p: style_mod.Paint, s: *const Style, bbox: ?Rect, el: u32, m: Matrix) ?ContextPaint {
+        return switch (p) {
+            .context_fill => if (b.context) |c| c.fill else null,
+            .context_stroke => if (b.context) |c| c.stroke else null,
+            else => .{ .paint = p, .style = s, .bbox = bbox, .el = el, .m = m },
+        };
+    }
+
+    /// A paint made for drawing with `from` re-expressed for drawing with `to` (gradients
+    /// and patterns get the difference in their own transform).
+    pub fn localPaint(b: *Builder, p: draw.Paint, from: Matrix, to: Matrix) Error!draw.Paint {
+        if (std.meta.eql(from, to)) return p;
+        const inv = to.invert() orelse return p;
+        const diff = inv.pre(from);
+        switch (p) {
+            .solid => return p,
+            .gradient => |i| {
+                var g = b.d.gradients.items[i];
+                g.transform = diff.pre(g.transform);
+                return .{ .gradient = try b.d.addGradient(g) };
+            },
+            .pattern => |i| {
+                var pt = b.d.patterns.items[i];
+                pt.transform = diff.pre(pt.transform);
+                return .{ .pattern = try b.d.addPattern(pt) };
+            },
+        }
+    }
+
+    /// The paint for a fill or stroke drawn with transform `m`, or null to draw nothing.
+    pub fn paintFor(b: *Builder, p: style_mod.Paint, s: *const Style, bbox: ?Rect, el: u32, m: Matrix) Error!?draw.Paint {
         switch (p) {
             .none => return null,
+            .context_fill, .context_stroke => {
+                // The context element's paint, in its user space and bounding box.
+                const c = b.context orelse return null;
+                const cp = (if (p == .context_fill) c.fill else c.stroke) orelse return null;
+                const paint = try b.paintFor(cp.paint, cp.style, cp.bbox, cp.el, cp.m) orelse return null;
+                return try b.localPaint(paint, cp.m, m);
+            },
             .color => |c| {
                 const rgba = s.resolve(c);
                 if (rgba.a <= 0) return null;
@@ -1303,8 +1365,14 @@ pub const Builder = struct {
 
     const Vertex = struct { p: Point, in_dir: ?Point, out_dir: ?Point };
 
-    fn renderMarkers(b: *Builder, path: draw.Path, s: *const Style, m: Matrix) Error!void {
+    fn renderMarkers(b: *Builder, shape: u32, path: draw.Path, bbox: ?Rect, s: *const Style, m: Matrix) Error!void {
         if (s.marker_start == null and s.marker_mid == null and s.marker_end == null) return;
+        // The shape is the markers' context element.
+        const saved_context = b.context;
+        defer b.context = saved_context;
+        // (Built apart from b.context: the stroke may read the enclosing context's fill.)
+        const context: PaintContext = .{ .fill = b.contextPaint(s.fill, s, bbox, shape, m), .stroke = b.contextPaint(s.stroke, s, bbox, shape, m) };
+        b.context = context;
         var verts: std.ArrayList(Vertex) = .empty;
         try markerVertices(b.scratch, path, &verts);
         if (verts.items.len == 0) return;

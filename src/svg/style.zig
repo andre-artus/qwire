@@ -37,6 +37,10 @@ pub const Paint = union(enum) {
     none,
     color: css.Color,
     url: struct { id: []const u8, fallback: ?PaintFallback },
+    /// SVG 2 context paint: the fill or stroke of the context element (the shape a marker
+    /// is on, or the <use> an element is instanced by). Resolved by the builder.
+    context_fill,
+    context_stroke,
 };
 
 pub const PaintOrderItem = enum(u2) { fill, stroke, markers };
@@ -410,8 +414,8 @@ pub const Styler = struct {
     fn applyValue(self: *Styler, s: *Style, parent: *const Style, p: Property, t: []const Token, loc: diag.Location) error{OutOfMemory}!bool {
         const ident = css.values.parseIdent(t);
         switch (p) {
-            .fill => s.fill = try self.paint(t, s.scheme, loc) orelse return false,
-            .stroke => s.stroke = try self.paint(t, s.scheme, loc) orelse return false,
+            .fill => s.fill = paintValue(t, s.scheme) orelse return false,
+            .stroke => s.stroke = paintValue(t, s.scheme) orelse return false,
             .fill_opacity => s.fill_opacity = opacityValue(t) orelse return false,
             .stroke_opacity => s.stroke_opacity = opacityValue(t) orelse return false,
             .opacity => s.opacity = opacityValue(t) orelse return false,
@@ -568,14 +572,12 @@ pub const Styler = struct {
         return true;
     }
 
-    fn paint(self: *Styler, t: []const Token, scheme: css.ColorScheme, loc: diag.Location) !?Paint {
+    fn paintValue(t: []const Token, scheme: css.ColorScheme) ?Paint {
         var it = css.values.nonWs(t);
         const first = it.peek() orelse return null;
         if (first.isIdent("none") and t.len == 1) return .none;
-        if (first.isIdent("context-fill") or first.isIdent("context-stroke")) {
-            self.reportOnce(.unsupported, loc, "context-paint", "context-fill/context-stroke are not supported; drawn as none", .{});
-            return .none;
-        }
+        if ((first.isIdent("context-fill") or first.isIdent("context-stroke")) and css.parser.trimWs(t).len == 1)
+            return if (first.isIdent("context-fill")) .context_fill else .context_stroke;
         if (first.kind == .url or first.isFunction("url")) {
             const id = urlRef(t[0..urlEnd(t)]) orelse return null;
             const rest = css.parser.trimWs(t[urlEnd(t)..]);

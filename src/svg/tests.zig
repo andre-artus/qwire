@@ -294,6 +294,28 @@ test "text-decoration: an ancestor's lines take the text's paint, a tspan's its 
     try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
 }
 
+test "context-fill and context-stroke: markers, use, nested contexts" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    // The marker's square takes the line's stroke (blue). The inner <use>'s fill is
+    // context-stroke of the outer <use> (red), which the rect then takes as context-fill.
+    const src = head ++
+        "<marker id='m' refX='2' refY='2' markerWidth='4' markerHeight='4' markerUnits='userSpaceOnUse'>" ++
+        "<rect width='4' height='4' fill='context-stroke'/></marker>" ++
+        "<path d='M3 3H8' stroke='blue' marker-start='url(#m)'/>" ++
+        "<defs><rect id='r' x='10' y='10' width='8' height='8' fill='context-fill'/>" ++
+        "<use id='u' href='#r' fill='context-stroke'/></defs>" ++
+        "<use href='#u' stroke='red' fill='green'/>" ++
+        "<rect x='12' y='2' width='6' height='6' fill='context-fill'/></svg>"; // no context: none
+    var p = try f.render(src, .{});
+    defer p.deinit(gpa);
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 2, 2));
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 14, 14));
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 15, 5));
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "gradient href: geometry only from the same kind; clipPath transform outside objectBoundingBox" {
     var f = try Fixture.init();
     defer f.deinit();

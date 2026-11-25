@@ -713,8 +713,8 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             origin = .{ .x = 0, .y = 0 };
         };
         for (st.paint_order) |item| switch (item) {
-            .fill => if (try b.paintFor(st.fill, st, lay.bbox, el)) |user_paint| {
-                const paint = try localPaint(b, user_paint, m, tm);
+            .fill => if (try b.paintFor(st.fill, st, lay.bbox, el, m)) |user_paint| {
+                const paint = try b.localPaint(user_paint, m, tm);
                 const face_index = try b.d.addFace(run[0].face.face);
                 const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets });
                 try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm } });
@@ -731,27 +731,6 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
         };
     }
     try decorations(b, lay, el, s, m, .over);
-}
-
-/// A paint given in user space (drawn with `m`) for a run drawn with `tm` (a rotated
-/// glyph's own space): gradients and patterns are re-expressed in that space.
-fn localPaint(b: *Builder, p: draw.Paint, m: Matrix, tm: Matrix) build_mod.Error!draw.Paint {
-    if (std.meta.eql(m, tm)) return p;
-    const inv = tm.invert() orelse return p;
-    const to_local = inv.pre(m);
-    switch (p) {
-        .solid => return p,
-        .gradient => |i| {
-            var g = b.d.gradients.items[i];
-            g.transform = to_local.pre(g.transform);
-            return .{ .gradient = try b.d.addGradient(g) };
-        },
-        .pattern => |i| {
-            var pt = b.d.patterns.items[i];
-            pt.transform = to_local.pre(pt.transform);
-            return .{ .pattern = try b.d.addPattern(pt) };
-        },
-    }
 }
 
 fn hasDecorator(list: []const style_mod.Decorator, st: *const Style) bool {
@@ -821,7 +800,7 @@ fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, la
             const path = try b.pb.finish(b.alloc(), .nonzero);
             const pi = try b.d.addPath(path);
             for (paint_style.paint_order) |item| switch (item) {
-                .fill => if (try b.paintFor(paint_style.fill, paint_style, lay.bbox, el)) |paint| {
+                .fill => if (try b.paintFor(paint_style.fill, paint_style, lay.bbox, el, m)) |paint| {
                     try b.d.add(.{ .fill = .{ .path = pi, .paint = paint, .opacity = paint_style.fill_opacity, .transform = m } });
                 },
                 .stroke => if (paint_style.stroke != .none) try b.strokePath(pi, path, paint_style, lay.bbox, el, m),
