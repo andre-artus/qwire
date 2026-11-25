@@ -20,11 +20,11 @@ const FileResolver = @import("resolver.zig").FileResolver;
 
 /// The families of resvg's tests/fonts, in the order its font database loads them.
 /// The suite's M+ 1p is an older release, named "Mplus 1p"; Google Fonts installs it as
-/// "M PLUS 1p".
+/// "M PLUS 1p" (for when the suite's own font files can't be loaded).
 pub const resvg_font_aliases = [_][2][]const u8{.{ "Mplus 1p", "M PLUS 1p" }};
 
 pub const resvg_test_fonts = [_][]const u8{
-    "Amiri",                "M PLUS 1p",            "Noto Mono",       "Noto Sans",
+    "Amiri",                "Mplus 1p",             "Noto Mono",       "Noto Sans",
     "Noto Sans Devanagari", "Noto Sans Malayalam",  "Noto Serif",      "Noto Znamenny Musical Notation",
     "Roboto Flex",          "Sedgwick Ave Display", "Source Sans Pro", "Yellowtail",
 };
@@ -247,7 +247,8 @@ pub fn run(env: *Env, cfg: Config) !u8 {
     }
     var status = try loadStatus(env, "svg");
     if (cfg.resvg and cfg.resvg_suite != null and !cfg.check) {
-        // Text tests are only comparable with resvg's own fonts installed.
+        // Text tests are only comparable with resvg's own fonts (loaded from the suite, or
+        // installed).
         var missing: std.ArrayList(u8) = .empty;
         for (resvg_test_fonts) |name| {
             if (try env.resvg_ctx.fonts.family(name, 400, .normal) == null) {
@@ -255,7 +256,7 @@ pub fn run(env: *Env, cfg: Config) !u8 {
                 try missing.appendSlice(a, name);
             }
         }
-        if (missing.items.len > 0) try env.out.print("resvg test fonts not installed (crates/resvg/tests/fonts): {s}\n", .{missing.items});
+        if (missing.items.len > 0) try env.out.print("resvg test fonts not found (crates/resvg/tests/fonts): {s}\n", .{missing.items});
     }
     var results: std.ArrayList(Result) = .empty;
     var counts = std.EnumArray(Status, usize).initFill(0);
@@ -329,6 +330,8 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
     var pix = svg.renderToPixels(env.gpa, if (t.suite == .resvg) env.resvg_ctx else env.ctx, env.renderer, &doc, .{
         .theme = .{ .color_scheme = if (t.dark) .dark else .light },
         .width = t.width,
+        // resvg draws glyphs as plain outlines; Edge (our own suite's reference) hints them.
+        .outline_text = t.suite == .resvg,
         .diagnostics = &diags,
         .resolver = files.resolver(),
     }) catch |e| {

@@ -72,11 +72,22 @@ pub const Factory2 = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
         GetSystemFontCollection: *const fn (Self, *?*FontCollection, BOOL) callconv(.winapi) HRESULT, // 3
-        _p4: [17]Pad, // 4 CreateCustomFontCollection .. 20 CreateEllipsisTrimmingSign
+        _p4: [8]Pad, // 4 CreateCustomFontCollection .. 11 CreateMonitorRenderingParams
+        CreateCustomRenderingParams: *const fn (Self, f32, f32, f32, u32, u32, *?*anyopaque) callconv(.winapi) HRESULT, // 12
+        _p13: [8]Pad, // 13 CreateGdiCompatibleTextLayout .. 20 CreateEllipsisTrimmingSign
         CreateTextAnalyzer: *const fn (Self, *?*TextAnalyzer) callconv(.winapi) HRESULT, // 21
-        _p22: [4]Pad, // 22 CreateNumberSubstitution .. 25 IDWriteFactory1::CreateCustomRenderingParams
+        _p22: [3]Pad, // 22 CreateNumberSubstitution .. 24 IDWriteFactory1::GetEudcFontCollection
+        CreateCustomRenderingParams1: *const fn (Self, f32, f32, f32, f32, u32, u32, *?*anyopaque) callconv(.winapi) HRESULT, // 25
         GetSystemFontFallback: *const fn (Self, *?*FontFallback) callconv(.winapi) HRESULT, // 26
     },
+    /// IDWriteRenderingParams that draw glyphs as plain outlines: no hinting, no text gamma
+    /// or contrast (DWRITE_RENDERING_MODE_OUTLINE), so text matches filled geometry.
+    pub fn outlineRenderingParams(self: *Factory2) Error!*anyopaque {
+        var out: ?*anyopaque = null;
+        // IDWriteFactory1's version also sets the grayscale enhanced contrast (to none).
+        try check(self.vtbl.CreateCustomRenderingParams1(self, 1.0, 0.0, 0.0, 0.0, 0, 6, &out));
+        return out.?;
+    }
     pub fn createTextAnalyzer(self: *Factory2) Error!*TextAnalyzer {
         var out: ?*TextAnalyzer = null;
         try check(self.vtbl.CreateTextAnalyzer(self, &out));
@@ -100,6 +111,34 @@ pub const Factory2 = extern struct {
         try check(self.vtbl.GetSystemFontFallback(self, &out));
         return out.?;
     }
+};
+
+/// IDWriteFontFile and IDWriteFontSet: only passed along here.
+pub const FontFile = extern struct { vtbl: *const IUnknownVtbl };
+pub const FontSet = extern struct { vtbl: *const IUnknownVtbl };
+
+/// IDWriteFactory5 (Windows 10 1703): font collections made from font files.
+pub const Factory5 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [4]Pad, // 3 GetSystemFontCollection .. 6 CreateFontFileReference's neighbours
+        CreateFontFileReference: *const fn (Self, base.WSTR, ?*const anyopaque, *?*FontFile) callconv(.winapi) HRESULT, // 7
+        _p8: [29]Pad, // 8 .. 36
+        CreateFontCollectionFromFontSet: *const fn (Self, *FontSet, *?*FontCollection) callconv(.winapi) HRESULT, // 37 (IDWriteFontCollection1)
+        _p38: [5]Pad, // 38 .. 42
+        CreateFontSetBuilder: *const fn (Self, *?*FontSetBuilder1) callconv(.winapi) HRESULT, // 43
+    },
+    pub const iid = GUID.parse("958db99a-be2a-4f09-af7d-65189803d1d3");
+};
+
+/// IDWriteFontSetBuilder1.
+pub const FontSetBuilder1 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [3]Pad, // 3 AddFontFaceReference (2), 5 AddFontSet
+        CreateFontSet: *const fn (Self, *?*FontSet) callconv(.winapi) HRESULT, // 6
+        AddFontFile: *const fn (Self, *FontFile) callconv(.winapi) HRESULT, // 7
+    },
 };
 
 pub const FontCollection = extern struct {

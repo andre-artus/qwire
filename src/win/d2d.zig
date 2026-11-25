@@ -363,7 +363,9 @@ pub const DeviceContext = extern struct {
         GetAntialiasMode: *const fn (Self) callconv(.winapi) u32, // 33
         SetTextAntialiasMode: *const fn (Self, u32) callconv(.winapi) void, // 34
         GetTextAntialiasMode: *const fn (Self) callconv(.winapi) u32, // 35
-        _p36: [5]Pad, // 36 SetTextRenderingParams .. 40 PushLayer
+        SetTextRenderingParams: *const fn (Self, ?*anyopaque) callconv(.winapi) void, // 36
+        GetTextRenderingParams: *const fn (Self, *?*anyopaque) callconv(.winapi) void, // 37
+        _p38: [3]Pad, // 38 SetTags, 39 GetTags, 40 PushLayer
         PopLayer: *const fn (Self) callconv(.winapi) void, // 41
         _p42: [3]Pad, // 42 Flush, 43 SaveDrawingState, 44 RestoreDrawingState
         PushAxisAlignedClip: *const fn (Self, *const RectF, u32) callconv(.winapi) void, // 45
@@ -445,6 +447,16 @@ pub const DeviceContext = extern struct {
     }
     pub fn textAntialiasMode(self: *DeviceContext) u32 {
         return self.vtbl.GetTextAntialiasMode(self);
+    }
+    /// IDWriteRenderingParams (null: the defaults).
+    pub fn setTextRenderingParams(self: *DeviceContext, params: ?*anyopaque) void {
+        self.vtbl.SetTextRenderingParams(self, params);
+    }
+    /// The current params, AddRef'd (or null).
+    pub fn textRenderingParams(self: *DeviceContext) ?*anyopaque {
+        var out: ?*anyopaque = null;
+        self.vtbl.GetTextRenderingParams(self, &out);
+        return out;
     }
     pub fn pushLayer(self: *DeviceContext, p: LayerParameters1) void {
         self.vtbl.PushLayer(self, &p, null);

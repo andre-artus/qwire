@@ -153,7 +153,15 @@ pub const Command = union(enum) {
 
     pub const Fill = struct { path: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
     pub const StrokeCmd = struct { path: u32, paint: Paint, opacity: f32 = 1, stroke: u32, transform: Matrix = .identity };
-    pub const Glyphs = struct { run: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
+    pub const Glyphs = struct {
+        run: u32,
+        paint: Paint,
+        opacity: f32 = 1,
+        transform: Matrix = .identity,
+        /// Drawn as plain outlines (no hinting or text gamma: text-rendering
+        /// geometricPrecision), rather than as DirectWrite renders text by default.
+        outline: bool = false,
+    };
     pub const ImageCmd = struct {
         /// Index into `Drawing.images`.
         image: u32,

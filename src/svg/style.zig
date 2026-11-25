@@ -92,6 +92,8 @@ pub const BaselineShift = union(enum) { baseline, sub, super, length: Length };
 
 pub const Overflow = enum(u8) { visible, hidden };
 
+pub const TextRendering = enum { auto, outline, hinted };
+
 pub const FontVariation = struct { tag: [4]u8, value: f32 };
 
 pub const DecorationLines = packed struct {
@@ -157,6 +159,9 @@ pub const Style = struct {
     pixelated: bool = false,
     /// `font-kerning: none` turns kerning off.
     kerning: bool = true,
+    /// text-rendering: geometricPrecision (outline glyphs) or optimizeLegibility/Speed
+    /// (hinted); auto leaves it to the host (BuildOptions.outline_text).
+    text_rendering: TextRendering = .auto,
     /// font-variation-settings: axis tags and values for variable fonts.
     font_variations: []const FontVariation = &.{},
     /// color-interpolation-filters: linearRGB (initial) or sRGB.
@@ -585,7 +590,11 @@ pub const Styler = struct {
             },
             .unicode_bidi => s.bidi_override = std.mem.eql(u8, ident orelse return false, "bidi-override") or std.mem.eql(u8, ident.?, "isolate-override"),
             .font_stretch => s.font_stretch = fontStretch(t) orelse return false,
-            .font_variant, .text_rendering => {},
+            .text_rendering => {
+                const v = ident orelse return false;
+                s.text_rendering = if (std.mem.eql(u8, v, "auto")) .auto else if (std.mem.eql(u8, v, "geometricPrecision")) .outline else if (std.mem.eql(u8, v, "optimizeLegibility") or std.mem.eql(u8, v, "optimizeSpeed")) .hinted else return false;
+            },
+            .font_variant => {},
         }
         return true;
     }
@@ -686,6 +695,7 @@ fn styleField(comptime p: Property) []const u8 {
         .text_decoration => "text_decoration",
         .font_variation_settings => "font_variations",
         .font_stretch => "font_stretch",
+        .text_rendering => "text_rendering",
         .mix_blend_mode => "blend_mode",
         .isolation => "isolate",
         .color_interpolation_filters => "linear_filters",

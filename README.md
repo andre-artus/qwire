@@ -128,13 +128,17 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Filters (tier 2) | every `fe*` primitive, run as Direct2D effects at device resolution: blur, offset, flood, composite (including arithmetic), merge, blend, colour matrix, component transfer, morphology, tile, turbulence, displacement map, convolve matrix, diffuse and specular lighting (distant, point and spot lights), drop shadow, `feImage` (images and element references); filter and primitive regions and units, `in`/`result`, linearRGB and sRGB; CSS filter functions and chains mixing them with `url()` filters; FillPaint, StrokePaint, BackgroundImage and BackgroundAlpha inputs as SourceGraphic (as resvg; reported) | `enable-background` (SVG 1.1; no browser has it) |
 | Text | `text`/`tspan`/`tref`, white space as browsers handle it, shaping by DirectWrite (kerning, ligatures, marks), x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, `font-kerning`, per-character fallback through the `font-family` list and then the system (each system substitution reported), stroked text and halos via outlines, text in clip paths, `textPath` (href to any shape or the SVG 2 `path` attribute, `startOffset`, `side`, `text-anchor`, dx/dy/rotate and baseline shifts along the path), `text-decoration` (propagated from ancestors with their paint, following dy, rotate and paths), `textLength` with `lengthAdjust` (spacing, spacingAndGlyphs; the innermost wins), variable fonts (`font-variation-settings`; weight, `font-stretch`, style and optical size set automatically), bidirectional text (levels by DirectWrite per chunk, `direction`, `unicode-bidi: bidi-override`, right-to-left shaping and mirroring), vertical text (`writing-mode` tb, tb-rl, vertical-rl/lr: CJK upright with vertical forms, other scripts sideways, central baseline, on paths too) | textPath `method="stretch"`, `glyph-orientation-vertical` |
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
+| Fonts | installed fonts, font files the host brings (`Context.Options.font_files`, found first), family aliases, `text-rendering` (`geometricPrecision` draws plain outlines; `auto` follows `BuildOptions.outline_text`, off by default: hinted like browsers) | |
 
-Against resvg's references (300 px), 1,596 of 1,780 tests are within 1% of pixels. By
-category: shapes 128/133, painting 299/314, structure 250/267, paint servers 152/163,
-filters 358/416, text 312/387, masking 97/100. The runner renders the resvg suite with that
-harness's font setup: the generic families map to its test fonts, and fallback goes through
-them before the system's (its older "Mplus 1p" is an alias for M PLUS 1p). Where an installed family is a variable font and the suite's is static (Google's Noto Sans), `font-stretch` narrows our text but not the reference. Install every font in its `tests/fonts`, all weights; the runner
-names the families that are missing. Some references follow SVG 1.1 or resvg's own
+Against resvg's references (300 px), 1,606 of 1,780 tests are within 1% of pixels. By
+category: shapes 128/133, painting 299/314, structure 250/267, paint servers 153/163,
+filters 358/416, text 321/387, masking 97/100. The runner renders the resvg suite with that
+harness's font setup: its own font files (`tests/fonts`, next to the suite) are loaded
+privately and found before installed fonts, the generic families map to them, fallback goes
+through them before the system's, and glyphs are drawn as plain outlines, as resvg draws
+them. Nothing needs installing; without those files the runner uses installed fonts of the
+same names and lists the missing ones. Our own suite keeps DirectWrite's usual (hinted)
+text, which is what Edge draws. Some references follow SVG 1.1 or resvg's own
 choices where browsers differ. Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size
 of 100×100, `medium` font size as 12 px (browsers use 16 px), textPath `side="right"` ignored (we follow
 SVG 2, as Firefox does), `unicode-bidi: bidi-override` ignored, horizontal punctuation forms in vertical text, and specular lighting brighter

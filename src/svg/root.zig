@@ -53,12 +53,14 @@ pub const Context = struct {
         fallback: []const []const u8 = &.{},
         /// Family names standing for other installed families (see font.Options.aliases).
         aliases: []const [2][]const u8 = &.{},
+        /// Font files the host brings, found before installed fonts (see font.Options.font_files).
+        font_files: []const []const u8 = &.{},
     };
 
     /// COM must be initialised on the thread (CoInitializeEx) for `<image>` support.
     pub fn init(gpa: std.mem.Allocator, options: Options) font.Fonts.Error!Context {
         return .{
-            .fonts = try font.Fonts.init(gpa, .{ .dwrite = options.dwrite, .generic = options.generic, .default_family = options.default_family, .fallback = options.fallback, .aliases = options.aliases }),
+            .fonts = try font.Fonts.init(gpa, .{ .dwrite = options.dwrite, .generic = options.generic, .default_family = options.default_family, .fallback = options.fallback, .aliases = options.aliases, .font_files = options.font_files }),
             .wic = win.wic.Factory.create() catch null,
         };
     }
@@ -114,6 +116,8 @@ pub const RenderOptions = struct {
     background: ?Color = null,
     diagnostics: ?*Diagnostics = null,
     resolver: ?Resolver = null,
+    /// See BuildOptions.outline_text.
+    outline_text: bool = false,
 };
 
 /// Parses nothing: builds `doc` and draws it into pixels on a WARP device (tests, CLIs).
@@ -130,7 +134,7 @@ pub fn renderToPixels(gpa: std.mem.Allocator, ctx: *Context, renderer: *draw.Ren
         w = w * fh / h;
         h = fh;
     }
-    var drawing = try doc.build(gpa, ctx, .{ .theme = options.theme, .viewport = size, .diagnostics = options.diagnostics, .resolver = options.resolver });
+    var drawing = try doc.build(gpa, ctx, .{ .theme = options.theme, .viewport = size, .diagnostics = options.diagnostics, .resolver = options.resolver, .outline_text = options.outline_text });
     defer drawing.deinit();
     const pw: u32 = @intFromFloat(@max(1, @ceil(w)));
     const ph: u32 = @intFromFloat(@max(1, @ceil(h)));

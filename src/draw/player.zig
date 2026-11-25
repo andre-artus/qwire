@@ -104,6 +104,8 @@ const State = struct {
     cmds: []const dr.Command,
     aux: *Aux = undefined,
     level: usize = 0,
+    /// Text rendering params: the context's own, and outline ones (Glyphs.outline).
+    text_params: [2]?*anyopaque = .{ null, null },
 
     fn path(s: *State, i: u32) Error!*d2d.Geometry {
         if (s.d.cache.paths[i]) |x| return x;
@@ -251,16 +253,21 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
 
     const saved_transform = dc.getTransform();
     const saved_text_aa = dc.textAntialiasMode();
+    const saved_params = dc.textRenderingParams();
     defer {
         dc.setTransform(saved_transform);
         dc.setTextAntialiasMode(saved_text_aa);
+        dc.setTextRenderingParams(saved_params);
+        if (saved_params) |p| win.release(p);
     }
     // ClearType is wrong for transformed or composited text.
     dc.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    const outline = outlineParams();
+    defer if (outline) |p| win.release(p);
 
     var aux: Aux = .{};
     defer aux.deinit();
-    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items };
+    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .text_params = .{ saved_params, outline } };
     try playRange(&s, 0, d.commands.items.len, &aux, 0);
 }
 
@@ -282,6 +289,13 @@ const Aux = struct {
         for (self.dcs) |x| if (x) |c| win.release(c);
     }
 };
+
+/// Outline rendering params from the shared DirectWrite factory, or null (defaults).
+fn outlineParams() ?*anyopaque {
+    const f = win.dwrite.Factory2.create() catch return null;
+    defer win.release(f);
+    return f.outlineRenderingParams() catch null;
+}
 
 fn matchingPop(cmds: []const dr.Command, open: usize) usize {
     var depth: usize = 0;
@@ -479,6 +493,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             const b = try s.brush(gl.paint, gl.opacity, .identity);
             defer win.release(b);
             s.setTransform(gl.transform);
+            dc.setTextRenderingParams(s.text_params[@intFromBool(gl.outline)]);
             dc.drawGlyphRun(pt(run.origin), &.{
                 .font_face = d.faces.items[run.face],
                 .font_em_size = run.em_size,

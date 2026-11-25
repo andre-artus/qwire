@@ -32,6 +32,9 @@ pub const Options = struct {
     /// Loads external files (`<image href="photo.png">`). Without one, only data URIs work:
     /// the library never touches the file system or network itself.
     resolver: ?Resolver = null,
+    /// What `text-rendering: auto` means: false draws text as DirectWrite renders it (hinted,
+    /// as browsers do on Windows); true draws glyphs as plain outlines, as resvg does.
+    outline_text: bool = false,
 };
 
 pub const Resolver = struct {
@@ -67,6 +70,7 @@ pub fn build(doc: *const Document, gpa: std.mem.Allocator, fonts: *font.Fonts, w
         .initial_viewport = size,
         .wic = wic,
         .resolver = options.resolver,
+        .outline_text = options.outline_text,
     };
     defer b.pb.deinit(gpa);
     const initial = styler.initial();
@@ -134,6 +138,8 @@ pub const Builder = struct {
     image_depth: u32 = 0,
     /// What context-fill and context-stroke mean here (inside a marker or a <use>).
     context: ?PaintContext = null,
+    /// text-rendering: auto draws outlines (Options.outline_text).
+    outline_text: bool = false,
     reported: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn alloc(b: *Builder) std.mem.Allocator {
@@ -656,6 +662,7 @@ pub const Builder = struct {
             .initial_viewport = size,
             .wic = b.wic,
             .resolver = b.resolver,
+            .outline_text = b.outline_text,
             .image_depth = b.image_depth + 1,
         };
         defer sub.pb.deinit(b.gpa);

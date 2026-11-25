@@ -197,6 +197,22 @@ const Collector = struct {
                     cs.* = try b.styler.compute(child, s);
                     if (!cs.display) continue;
                     const tp = try c.pathFor(child, cs);
+                    // Without a path (reported) its text isn't drawn, and it takes no part in
+                    // the layout: the text around it stays one chunk. As in resvg, white space
+                    // collapses with its text in place, and only that white space remains.
+                    if (tp.points.len == 0) {
+                        const first_char = c.chars.items.len;
+                        const first_list = c.lists.items.len;
+                        try c.add(child, cs, shift.with(cs));
+                        var keep = first_char;
+                        for (c.chars.items[first_char..]) |ch| if (ch.cp == ' ') {
+                            c.chars.items[keep] = ch;
+                            keep += 1;
+                        };
+                        c.chars.items.len = keep;
+                        for (c.lists.items[first_list..]) |*pl| pl.* = .{ .start = keep, .end = keep };
+                        continue;
+                    }
                     try c.paths.append(b.scratch, tp);
                     const saved = c.current_path;
                     c.current_path = @intCast(c.paths.items.len - 1);
@@ -941,7 +957,12 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
                 const paint = try b.localPaint(user_paint, m, tm);
                 const face_index = try b.d.addFace(run[0].face.face);
                 const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets, .rtl = rtl, .sideways = run[0].upright });
-                try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm } });
+                const outline = switch (st.text_rendering) {
+                    .auto => b.outline_text,
+                    .outline => true,
+                    .hinted => false,
+                };
+                try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm, .outline = outline } });
             },
             .stroke => if (st.stroke != .none) {
                 b.pb.reset();

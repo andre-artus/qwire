@@ -447,6 +447,29 @@ test "vertical text: a column centred on x, CJK upright, Latin sideways" {
     try testing.expect(!f.diags.has(.unsupported));
 }
 
+test "a textPath without a path draws nothing and doesn't split the text" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Centred on x = 100: with the textPath ignored, "HH HH" is one chunk, symmetric about it.
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='200' height='40'>
+        \\<text x='100' y='30' font-family='Arial' font-size='20' text-anchor='middle'>HH<textPath>WWW</textPath>HH</text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    var lo: usize = p.width;
+    var hi: usize = 0;
+    for (0..p.height) |y| for (0..p.width) |x| {
+        if (p.data[(y * p.width + x) * 4 + 3] > 128) {
+            lo = @min(lo, x);
+            hi = @max(hi, x);
+        }
+    };
+    try testing.expect(@abs(@as(f32, @floatFromInt(lo + hi)) / 2 - 100) < 2);
+    try testing.expect(hi - lo < 60); // no room left for the W's
+    try testing.expect(f.diags.has(.reference));
+}
+
 test "textPath: glyphs follow the path, text off its end isn't drawn" {
     var f = try Fixture.init();
     defer f.deinit();

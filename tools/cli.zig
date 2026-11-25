@@ -87,6 +87,7 @@ fn svgCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out:
     var opts: svg.RenderOptions = .{};
     var vars: std.ArrayList(svg.Theme.Variable) = .empty;
     var gpu = false;
+    var font_dir: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -104,6 +105,10 @@ fn svgCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out:
             opts.theme.color_scheme = .dark;
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu = true;
+        } else if (std.mem.eql(u8, a, "--outline-text")) {
+            opts.outline_text = true;
+        } else if (std.mem.eql(u8, a, "--font-dir")) {
+            font_dir = needs(out, args, &i, a) orelse return 2;
         } else if (std.mem.eql(u8, a, "--width") or std.mem.eql(u8, a, "--height")) {
             const v = needs(out, args, &i, a) orelse return 2;
             const n = std.fmt.parseInt(u32, v, 10) catch {
@@ -161,7 +166,9 @@ fn svgCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out:
         return 1;
     };
     defer doc.deinit();
-    var ctx = try svg.Context.init(gpa, .{});
+    // --font-dir: fonts found before installed ones (e.g. resvg's tests/fonts).
+    const font_files = if (font_dir) |d| try fontFilesIn(arena, io, d) else &.{};
+    var ctx = try svg.Context.init(gpa, .{ .font_files = font_files });
     defer ctx.deinit();
     var renderer = try draw.Renderer.init(.{ .warp = !gpu });
     defer renderer.deinit();
@@ -233,6 +240,31 @@ fn mathCommand(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]co
     return 0;
 }
 
+/// The .ttf/.otf files in the resvg suite's sibling `fonts` folder.
+fn resvgFontFiles(arena: std.mem.Allocator, io: std.Io, suite: ?[]const u8) ![]const []const u8 {
+    const s = suite orelse return &.{};
+    return fontFilesIn(arena, io, try std.fs.path.join(arena, &.{ s, "..", "fonts" }));
+}
+
+/// The .ttf/.otf files in a folder, sorted by name.
+fn fontFilesIn(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]const []const u8 {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        if (!std.ascii.endsWithIgnoreCase(e.name, ".ttf") and !std.ascii.endsWithIgnoreCase(e.name, ".otf")) continue;
+        try list.append(arena, try std.fs.path.join(arena, &.{ dir_path, e.name }));
+    }
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return list.items;
+}
+
 fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, cmd: []const u8, args: []const [:0]const u8) !u8 {
     var cfg: runner.Config = .{};
     var explicit_suite = false;
@@ -278,9 +310,12 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
 
     var ctx = try svg.Context.init(gpa, .{});
     defer ctx.deinit();
-    // resvg's harness (crates/resvg/tests/integration/main.rs) maps the generic families to
-    // its test fonts; install them (crates/resvg/tests/fonts) for comparable text.
+    // resvg's harness (crates/resvg/tests/integration/main.rs) renders with its test fonts
+    // (crates/resvg/tests/fonts, next to the suite) and maps the generic families to them.
+    // Loaded from there, the exact files the references used; installed ones otherwise.
+    const font_files = try resvgFontFiles(arena, io, cfg.resvg_suite);
     var resvg_ctx = try svg.Context.init(gpa, .{
+        .font_files = font_files,
         .generic = .{
             .serif = "Noto Serif",
             .sans_serif = "Noto Sans",
@@ -290,7 +325,7 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
         },
         // resvg falls back through its test fonts (in their file order) before anything else.
         .fallback = &runner.resvg_test_fonts,
-        .aliases = &runner.resvg_font_aliases,
+        .aliases = if (font_files.len == 0) &runner.resvg_font_aliases else &.{},
     });
     defer resvg_ctx.deinit();
     var renderer = try draw.Renderer.init(.{});

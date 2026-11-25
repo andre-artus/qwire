@@ -47,6 +47,9 @@ pub const Options = struct {
     /// Family names that stand for another installed family ({ name, installed }), e.g. a
     /// family renamed between releases. Matched ignoring case.
     aliases: []const [2][]const u8 = &.{},
+    /// Font files (paths) the host brings: their families are found before installed ones.
+    /// Needs Windows 10 1703; files that can't be read are skipped.
+    font_files: []const []const u8 = &.{},
 };
 
 /// A resolved font: one face of one family, at a weight and style.
@@ -80,6 +83,8 @@ pub const Fonts = struct {
     gpa: std.mem.Allocator,
     factory: *dw.Factory2,
     collection: *dw.FontCollection,
+    /// The host's font files (Options.font_files), searched first.
+    private: ?*dw.FontCollection = null,
     fallback: *dw.FontFallback,
     analyzer: *dw.TextAnalyzer,
     options: Options,
@@ -109,7 +114,36 @@ pub const Fonts = struct {
         const fallback = try factory.systemFontFallback();
         errdefer win.release(fallback);
         const analyzer = try factory.createTextAnalyzer();
-        return .{ .gpa = gpa, .factory = factory, .collection = collection, .fallback = fallback, .analyzer = analyzer, .options = options, .arena = .init(gpa) };
+        errdefer win.release(analyzer);
+        const private = try privateCollection(gpa, factory, options.font_files);
+        return .{ .gpa = gpa, .factory = factory, .collection = collection, .private = private, .fallback = fallback, .analyzer = analyzer, .options = options, .arena = .init(gpa) };
+    }
+
+    /// A collection of the given font files, or null (none given, none readable, or a
+    /// Windows without font sets).
+    fn privateCollection(gpa: std.mem.Allocator, factory: *dw.Factory2, files: []const []const u8) Error!?*dw.FontCollection {
+        if (files.len == 0) return null;
+        const f5 = win.base.query(dw.Factory5, factory) orelse return null;
+        defer win.release(f5);
+        var builder: ?*dw.FontSetBuilder1 = null;
+        if (!win.base.succeeded(f5.vtbl.CreateFontSetBuilder(f5, &builder)) or builder == null) return null;
+        defer win.release(builder.?);
+        var added: usize = 0;
+        for (files) |path| {
+            const w = try win.base.wide(gpa, path);
+            defer gpa.free(w);
+            var file: ?*dw.FontFile = null;
+            if (!win.base.succeeded(f5.vtbl.CreateFontFileReference(f5, w, null, &file)) or file == null) continue;
+            defer win.release(file.?);
+            if (win.base.succeeded(builder.?.vtbl.AddFontFile(builder.?, file.?))) added += 1;
+        }
+        if (added == 0) return null;
+        var set: ?*dw.FontSet = null;
+        if (!win.base.succeeded(builder.?.vtbl.CreateFontSet(builder.?, &set)) or set == null) return null;
+        defer win.release(set.?);
+        var coll: ?*dw.FontCollection = null;
+        if (!win.base.succeeded(f5.vtbl.CreateFontCollectionFromFontSet(f5, set.?, &coll))) return null;
+        return coll;
     }
 
     pub fn deinit(self: *Fonts) void {
@@ -125,6 +159,7 @@ pub const Fonts = struct {
         self.faces.deinit(self.gpa);
         win.release(self.analyzer);
         win.release(self.fallback);
+        if (self.private) |p| win.release(p);
         win.release(self.collection);
         win.release(self.factory);
         self.arena.deinit();
@@ -159,7 +194,8 @@ pub const Fonts = struct {
     fn load(self: *Fonts, name: []const u8, weight: u16, style: Style) Error!?*Face {
         const w = try win.base.wide(self.gpa, name);
         defer self.gpa.free(w);
-        const fam = try self.collection.findFamily(w) orelse return null;
+        const fam = (if (self.private) |p| try p.findFamily(w) else null) orelse
+            try self.collection.findFamily(w) orelse return null;
         defer win.release(fam);
         const font = try fam.firstMatchingFont(weight, dw.FONT_STRETCH_NORMAL, styleValue(style));
         return try self.makeFace(font);
