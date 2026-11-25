@@ -62,6 +62,8 @@ const Test = struct {
     suite_png: ?[]const u8 = null,
     /// Render width in pixels (null: intrinsic size). resvg's references are 300 px wide.
     width: ?u32 = null,
+    /// Shown on the review page: why the test has no reference, say.
+    info: []const u8 = "",
 };
 
 const Status = enum { pass, regression, new, wrong, reference_wrong, err };
@@ -129,19 +131,24 @@ fn listTests(env: *Env, cfg: Config) ![]Test {
             return out.items;
         };
         defer dir.close(env.io);
+        // The tests resvg's harness runs (integration/render.rs); the PNGs of others aren't
+        // resvg's renderings (some are another size), so they aren't compared.
+        const harness = try harnessTests(env, suite);
         var walker = try dir.walk(a);
         defer walker.deinit();
         while (try walker.next(env.io)) |e| {
             if (e.kind != .file or !std.ascii.endsWithIgnoreCase(e.path, ".svg")) continue;
             const stem = e.path[0 .. e.path.len - 4];
             const rel = try normalize(a, stem);
+            const in_harness = if (harness) |h| h.contains(rel) else true;
             try out.append(a, .{
                 .id = try std.fmt.allocPrint(a, "resvg/{s}", .{rel}),
                 .file = try std.fmt.allocPrint(a, "{s}/{s}", .{ suite, e.path }),
                 .dark = false,
                 .suite = .resvg,
-                .suite_png = try std.fmt.allocPrint(a, "{s}/{s}.png", .{ suite, stem }),
+                .suite_png = if (in_harness) try std.fmt.allocPrint(a, "{s}/{s}.png", .{ suite, stem }) else null,
                 .width = 300,
+                .info = if (in_harness) "" else "Not run by resvg's own test harness (integration/render.rs): its PNG isn't a resvg rendering, so it isn't compared.",
             });
         }
     };
@@ -157,6 +164,24 @@ fn listTests(env: *Env, cfg: Config) ![]Test {
         if (cfg.limit) |l| if (filtered.items.len >= l) break;
     }
     return filtered.items;
+}
+
+/// The test names in resvg's integration/render.rs (next to the suite), or null if it can't
+/// be read (then every test is compared).
+fn harnessTests(env: *Env, suite: []const u8) !?std.StringHashMapUnmanaged(void) {
+    const a = env.arena;
+    const path = try std.fs.path.join(a, &.{ suite, "..", "integration", "render.rs" });
+    const src = std.Io.Dir.cwd().readFileAlloc(env.io, path, a, .limited(4 << 20)) catch return null;
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    var rest: []const u8 = src;
+    const marker = "(\"tests/";
+    while (std.mem.indexOf(u8, rest, marker)) |i| {
+        rest = rest[i + marker.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+        try set.put(a, rest[0..end], {});
+        rest = rest[end..];
+    }
+    return if (set.count() > 0) set else null;
 }
 
 fn normalize(a: std.mem.Allocator, p: []const u8) ![]u8 {
@@ -280,18 +305,27 @@ pub fn run(env: *Env, cfg: Config) !u8 {
         counts.get(.wrong), counts.get(.reference_wrong), counts.get(.err),        timer_total,
     });
     // How close to the references: share of tests whose best reference differs by under 1%, 5%.
+    // A reference of another size isn't a comparison: those are counted apart.
     var with_ref: usize = 0;
     var under1: usize = 0;
     var under5: usize = 0;
+    var other_size: usize = 0;
     for (results.items) |r| {
         if (r.refs.len == 0) continue;
+        var best: ?f32 = null;
+        for (r.refs) |ref| if (ref.same_size) {
+            best = @min(best orelse 1, ref.ratio);
+        };
+        const b = best orelse {
+            other_size += 1;
+            continue;
+        };
         with_ref += 1;
-        var best: f32 = 1;
-        for (r.refs) |ref| best = @min(best, ref.ratio);
-        if (best < 0.01) under1 += 1;
-        if (best < 0.05) under5 += 1;
+        if (b < 0.01) under1 += 1;
+        if (b < 0.05) under5 += 1;
     }
     if (with_ref > 0) try env.out.print("against references: {d} of {d} within 1% of pixels, {d} within 5%\n", .{ under1, with_ref, under5 });
+    if (other_size > 0) try env.out.print("{d} with references of another size only (not compared)\n", .{other_size});
     if (cfg.check) {
         for (results.items) |r| if (r.status == .regression or r.status == .err) {
             try env.out.print("  {s}: {s} ({d:.2}% of pixels differ from the baseline)\n", .{ r.t.id, @tagName(r.status), r.baseline_ratio * 100 });
@@ -477,6 +511,7 @@ fn writeReviewPage(env: *Env, results: []const Result) !void {
             std.json.fmt(r.err, .{}),  std.json.fmt(r.diags, .{}), std.json.fmt(r.kinds, .{}), r.ms,
         });
         try w.print(",\"source\":{f}", .{std.json.fmt(try fileUrl(a, env.repo_abs, r.t.file), .{})});
+        if (r.t.info.len > 0) try w.print(",\"info\":{f}", .{std.json.fmt(r.t.info, .{})});
         if (r.ours) |o| try w.print(",\"ours\":{f}", .{std.json.fmt(try fileUrl(a, env.repo_abs, o), .{})});
         if (r.baseline) |o| try w.print(",\"baseline\":{f},\"baselineRatio\":{d:.5}", .{ std.json.fmt(try fileUrl(a, env.repo_abs, o), .{}), r.baseline_ratio });
         if (r.baseline_diff) |o| try w.print(",\"baselineDiff\":{f}", .{std.json.fmt(try fileUrl(a, env.repo_abs, o), .{})});
@@ -690,6 +725,7 @@ const page_body =
     \\  const imgs = el("div", { className: "imgs" });
     \\  for (const [src, cap] of figures(t)) { const f = fig(src, cap); f.querySelector("img").onclick = () => openViewer(t); imgs.append(f); }
     \\  c.append(imgs);
+    \\  if (t.info) c.append(el("p", { textContent: t.info }));
     \\  if (t.err) c.append(el("pre", { textContent: t.err }));
     \\  if (t.diags) c.append(el("pre", { textContent: t.diags.trim() }));
     \\  if (t.note) c.append(el("p", { textContent: "Note: " + t.note }));
