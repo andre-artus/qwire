@@ -71,7 +71,13 @@ const Ctx = struct {
         const v = attrs.trim(c.b.doc.attr(el, name) orelse return c.previous());
         if (std.mem.eql(u8, v, "SourceGraphic")) return .source_graphic;
         if (std.mem.eql(u8, v, "SourceAlpha")) return .source_alpha;
-        if (std.mem.eql(u8, v, "BackgroundImage") or std.mem.eql(u8, v, "BackgroundAlpha") or std.mem.eql(u8, v, "FillPaint") or std.mem.eql(u8, v, "StrokePaint")) {
+        if (std.mem.eql(u8, v, "FillPaint") or std.mem.eql(u8, v, "StrokePaint")) {
+            // At risk in Filter Effects 1 and left out by browsers; resvg uses the source
+            // graphic instead, and so do we.
+            c.b.reportOnce(.approximation, c.b.loc(el), v, "filter input {s} is drawn as SourceGraphic (as resvg does)", .{v});
+            return .source_graphic;
+        }
+        if (std.mem.eql(u8, v, "BackgroundImage") or std.mem.eql(u8, v, "BackgroundAlpha")) {
             c.b.reportOnce(.unsupported, c.b.loc(el), v, "filter input {s} is not supported; transparent instead", .{v});
             return .transparent;
         }
