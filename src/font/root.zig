@@ -91,6 +91,11 @@ pub const Fonts = struct {
     /// returned: looking them up again by family name can give another face. Cambria Math,
     /// for one, reports the family name "Cambria".)
     fallback_faces: std.AutoHashMapUnmanaged(usize, *Face) = .empty,
+    /// Variable font instances (font-variation-settings), keyed by a hash of the base face
+    /// and the axis values. They share the base face's IDWriteFont.
+    variations: std.AutoHashMapUnmanaged(u64, *Face) = .empty,
+    /// Faces known to have no variations (their instances are themselves).
+    static_faces: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     pub const Error = dw.Error || error{OutOfMemory};
 
@@ -112,6 +117,10 @@ pub const Fonts = struct {
         while (it.next()) |v| if (v.*) |f| releaseFace(f);
         var it2 = self.fallback_faces.valueIterator();
         while (it2.next()) |v| releaseFace(v.*);
+        var it3 = self.variations.valueIterator();
+        while (it3.next()) |v| win.release(v.*.face);
+        self.variations.deinit(self.gpa);
+        self.static_faces.deinit(self.gpa);
         self.fallback_faces.deinit(self.gpa);
         self.faces.deinit(self.gpa);
         win.release(self.analyzer);
@@ -178,6 +187,96 @@ pub const Fonts = struct {
             if (m1.subscript_position_y != 0) f.subscript_y = m1.subscript_position_y;
             if (m1.superscript_position_y != 0) f.superscript_y = m1.superscript_position_y;
         }
+        return f;
+    }
+
+    pub const Axis = dw.FontAxisValue;
+
+    pub fn tag(comptime t: *const [4]u8) u32 {
+        return dw.featureTag(t);
+    }
+
+    /// What CSS sets on a variable font's axes by itself (CSS Fonts 4 §7.1): weight, width,
+    /// slant or italic, and optical size from the font size.
+    pub const AutoAxes = struct {
+        weight: f32 = 400,
+        /// font-stretch, as a percentage.
+        stretch: f32 = 100,
+        style: Style = .normal,
+        /// font-optical-sizing: auto (the font size in CSS px); null for none.
+        optical_size: ?f32 = null,
+    };
+
+    /// The instance of `base` (a variable font) for the CSS font properties (`auto`, on the
+    /// axes it has) and font-variation-settings (`axes`, which win). `base` itself for a
+    /// font without variations, or where DirectWrite can't make instances (before Windows
+    /// 10 1709).
+    pub fn variation(self: *Fonts, base: *Face, auto: AutoAxes, axes: []const Axis) Error!*Face {
+        AcquireSRWLockExclusive(&self.lock);
+        defer ReleaseSRWLockExclusive(&self.lock);
+        if (self.static_faces.contains(@intFromPtr(base))) return base;
+        var h = std.hash.Wyhash.init(@intFromPtr(base));
+        h.update(std.mem.asBytes(&auto));
+        h.update(std.mem.sliceAsBytes(axes));
+        const key = h.final();
+        if (self.variations.get(key)) |f| return f;
+        const f5 = win.base.query(dw.FontFace5, base.face) orelse {
+            try self.static_faces.put(self.gpa, @intFromPtr(base), {});
+            return base;
+        };
+        defer win.release(f5);
+        if (f5.vtbl.HasVariations(f5) == 0) {
+            try self.static_faces.put(self.gpa, @intFromPtr(base), {});
+            return base;
+        }
+        var res: ?*dw.FontResource = null;
+        if (!win.base.succeeded(f5.vtbl.GetFontResource(f5, &res)) or res == null) return base;
+        defer win.release(res.?);
+        var list: [48]Axis = undefined;
+        const n = f5.vtbl.GetFontAxisValueCount(f5);
+        if (n > 32) return base;
+        try dw.check(f5.vtbl.GetFontAxisValues(f5, &list, n));
+        var len: usize = n;
+        var simulations = base.font.simulations();
+        // The automatic axes, where the font has them; a real axis replaces DirectWrite's
+        // synthetic bold or oblique.
+        for (list[0..len]) |*cur| {
+            if (cur.tag == tag("wght")) {
+                cur.value = auto.weight;
+                simulations &= ~@as(u32, 1);
+            } else if (cur.tag == tag("wdth")) {
+                cur.value = auto.stretch;
+            } else if (cur.tag == tag("opsz")) {
+                if (auto.optical_size) |o| cur.value = o;
+            } else if (cur.tag == tag("ital")) {
+                cur.value = if (auto.style == .italic) 1 else 0;
+                if (auto.style == .italic) simulations &= ~@as(u32, 2);
+            } else if (cur.tag == tag("slnt")) {
+                // CSS oblique is 14° clockwise; slnt counts counter-clockwise.
+                cur.value = if (auto.style == .normal) 0 else -14;
+                if (auto.style != .normal) simulations &= ~@as(u32, 2);
+            }
+        }
+        for (axes) |ax| {
+            for (list[0..len]) |*cur| {
+                if (cur.tag == ax.tag) {
+                    cur.value = ax.value;
+                    break;
+                }
+            } else if (len < list.len) {
+                list[len] = ax;
+                len += 1;
+            }
+        }
+        var out: ?*dw.FontFace5 = null;
+        try dw.check(res.?.vtbl.CreateFontFace(res.?, simulations, &list, @intCast(len), &out));
+        const face: *dw.FontFace = @ptrCast(out.?);
+        errdefer win.release(face);
+        const f = try self.arena.allocator().create(Face);
+        f.* = base.*;
+        f.face = face;
+        f.metrics = face.metrics();
+        try self.variations.put(self.gpa, key, f);
         return f;
     }
 

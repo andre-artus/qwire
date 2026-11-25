@@ -268,6 +268,33 @@ pub const FontFace = extern struct {
 };
 
 /// IDWriteFontFace1: only GetMetrics (with sub/superscript positions).
+/// DWRITE_FONT_AXIS_VALUE: an OpenType variation axis tag (as a little-endian u32, like
+/// feature tags) and its value.
+pub const FontAxisValue = extern struct { tag: u32, value: f32 };
+
+/// IDWriteFontFace5 (Windows 10 1709): variable font axis values.
+pub const FontFace5 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [50]Pad, // 3 .. 52 (IDWriteFontFace .. IDWriteFontFace4)
+        GetFontAxisValueCount: *const fn (Self) callconv(.winapi) u32, // 53
+        GetFontAxisValues: *const fn (Self, [*]FontAxisValue, u32) callconv(.winapi) HRESULT, // 54
+        HasVariations: *const fn (Self) callconv(.winapi) BOOL, // 55
+        GetFontResource: *const fn (Self, *?*FontResource) callconv(.winapi) HRESULT, // 56
+    },
+    pub const iid = GUID.parse("98eff3a5-b667-479a-b145-e2fa5b9fdc29");
+};
+
+/// IDWriteFontResource: a font file's face, from which instances with any axis values are
+/// made.
+pub const FontResource = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [10]Pad, // 3 GetFontFile .. 12 HasVariations
+        CreateFontFace: *const fn (Self, u32, [*]const FontAxisValue, u32, *?*FontFace5) callconv(.winapi) HRESULT, // 13
+    },
+};
+
 pub const FontFace1 = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,

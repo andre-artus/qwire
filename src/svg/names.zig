@@ -146,6 +146,7 @@ pub const Property = enum(u8) {
     color_interpolation,
     color_interpolation_filters,
     font_kerning,
+    font_variation_settings,
     // not inherited
     opacity,
     /// Not inherited, but propagated: see `Style.decorations`.

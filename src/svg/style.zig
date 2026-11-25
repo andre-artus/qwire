@@ -92,6 +92,8 @@ pub const BaselineShift = union(enum) { baseline, sub, super, length: Length };
 
 pub const Overflow = enum(u8) { visible, hidden };
 
+pub const FontVariation = struct { tag: [4]u8, value: f32 };
+
 pub const DecorationLines = packed struct {
     underline: bool = false,
     overline: bool = false,
@@ -133,6 +135,8 @@ pub const Style = struct {
     lang: []const u8 = "",
     font_size: f32 = 16,
     font_weight: u16 = 400,
+    /// font-stretch as a percentage (variable fonts' width axis).
+    font_stretch: f32 = 100,
     font_style: font.Style = .normal,
     text_anchor: enum(u8) { start, middle, end } = .start,
     letter_spacing: f32 = 0,
@@ -153,6 +157,8 @@ pub const Style = struct {
     pixelated: bool = false,
     /// `font-kerning: none` turns kerning off.
     kerning: bool = true,
+    /// font-variation-settings: axis tags and values for variable fonts.
+    font_variations: []const FontVariation = &.{},
     /// color-interpolation-filters: linearRGB (initial) or sRGB.
     linear_filters: bool = true,
     /// color-interpolation: sRGB (initial) or linearRGB (masks compute luminance with it).
@@ -544,6 +550,7 @@ pub const Styler = struct {
                 s.non_scaling_stroke = std.mem.eql(u8, v, "non-scaling-stroke");
             },
             .transform => s.transform = if (ident != null and std.mem.eql(u8, ident.?, "none")) null else cssTransform(t) orelse return false,
+            .font_variation_settings => s.font_variations = (try fontVariations(self.arena, t)) orelse return false,
             .mix_blend_mode => s.blend_mode = blendMode(ident orelse return false) orelse return false,
             .isolation => {
                 const v = ident orelse return false;
@@ -577,7 +584,8 @@ pub const Styler = struct {
                 } else return false;
             },
             .unicode_bidi => s.bidi_override = std.mem.eql(u8, ident orelse return false, "bidi-override") or std.mem.eql(u8, ident.?, "isolate-override"),
-            .font_stretch, .font_variant, .text_rendering => {},
+            .font_stretch => s.font_stretch = fontStretch(t) orelse return false,
+            .font_variant, .text_rendering => {},
         }
         return true;
     }
@@ -676,6 +684,8 @@ fn styleField(comptime p: Property) []const u8 {
         .image_rendering => "pixelated",
         .font_kerning => "kerning",
         .text_decoration => "text_decoration",
+        .font_variation_settings => "font_variations",
+        .font_stretch => "font_stretch",
         .mix_blend_mode => "blend_mode",
         .isolation => "isolate",
         .color_interpolation_filters => "linear_filters",
@@ -826,6 +836,44 @@ fn spacing(t: []const Token, font_size: f32) ?f32 {
     if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "normal")) 0 else null;
     const l = css.values.parseLength(t) orelse return null;
     return absoluteLength(l, font_size, 16);
+}
+
+/// font-stretch: a keyword or a percentage.
+fn fontStretch(t: []const Token) ?f32 {
+    if (css.values.parseIdent(t)) |v| {
+        const map = std.StaticStringMap(f32).initComptime(.{
+            .{ "ultra-condensed", 50 }, .{ "extra-condensed", 62.5 }, .{ "condensed", 75 },   .{ "semi-condensed", 87.5 },
+            .{ "normal", 100 },         .{ "semi-expanded", 112.5 },  .{ "expanded", 125 },    .{ "extra-expanded", 150 },
+            .{ "ultra-expanded", 200 },
+        });
+        return map.get(v);
+    }
+    var it = css.values.nonWs(t);
+    const x = it.next() orelse return null;
+    if (x.kind != .percentage or x.number < 0 or !it.done()) return null;
+    return @floatCast(x.number);
+}
+
+/// font-variation-settings: `normal`, or a comma-separated list of a four-character string
+/// and a number.
+fn fontVariations(a: std.mem.Allocator, t: []const Token) !?[]const FontVariation {
+    var out: std.ArrayList(FontVariation) = .empty;
+    var it = css.values.nonWs(t);
+    if (it.peek()) |first| if (first.isIdent("normal")) {
+        _ = it.next();
+        return if (it.done()) &.{} else null;
+    };
+    while (true) {
+        const tag = it.next() orelse return null;
+        if (tag.kind != .string or tag.text.len != 4) return null;
+        for (tag.text) |ch| if (ch < 0x20 or ch > 0x7E) return null;
+        const num = it.next() orelse return null;
+        if (num.kind != .number) return null;
+        try out.append(a, .{ .tag = tag.text[0..4].*, .value = @floatCast(num.number) });
+        const sep = it.next() orelse break;
+        if (sep.kind != .comma) return null;
+    }
+    return out.items;
 }
 
 /// A CSS <blend-mode> (or plus-lighter).

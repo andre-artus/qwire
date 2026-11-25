@@ -522,6 +522,18 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
                 }
             }
         }
+        // A variable font: the instance for the font properties and font-variation-settings.
+        {
+            var axes: [16]font.Fonts.Axis = undefined;
+            const n = @min(st.font_variations.len, axes.len);
+            for (st.font_variations[0..n], 0..) |v, k| axes[k] = .{ .tag = std.mem.readInt(u32, &v.tag, .little), .value = v.value };
+            face = try b.fonts.variation(face, .{
+                .weight = @floatFromInt(st.font_weight),
+                .stretch = st.font_stretch,
+                .style = st.font_style,
+                .optical_size = st.font_size,
+            }, axes[0..n]);
+        }
         ch.face = face;
     }
 
