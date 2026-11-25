@@ -150,7 +150,14 @@ const State = struct {
         var acc: ?*d2d.Geometry = null;
         errdefer if (acc) |a| win.release(a);
         for (c.items) |item| {
-            const geo = try s.factory.createTransformedGeometry(try s.path(item.path), toD2D(item.transform));
+            var geo = try s.factory.createTransformedGeometry(try s.path(item.path), toD2D(item.transform));
+            if (item.clip) |ci| {
+                const own = try s.factory.createTransformedGeometry(try s.clip(ci), toD2D(item.clip_transform));
+                defer win.release(own);
+                const whole = geo;
+                defer win.release(whole);
+                geo = try combine(s.factory, whole, own, d2d.COMBINE_MODE_INTERSECT);
+            }
             if (acc) |a| {
                 defer win.release(a);
                 defer win.release(geo);

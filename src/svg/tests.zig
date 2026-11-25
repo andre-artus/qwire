@@ -316,6 +316,23 @@ test "context-fill and context-stroke: markers, use, nested contexts" {
     try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
 }
 
+test "clip-path on a child of clipPath clips what that child adds" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // The left half's child is clipped to its top half; the right child isn't clipped.
+    const src = head ++
+        "<clipPath id='top'><rect width='20' height='10'/></clipPath>" ++
+        "<clipPath id='c'><rect width='10' height='20' clip-path='url(#top)'/>" ++
+        "<rect x='10' width='10' height='20'/></clipPath>" ++
+        "<rect width='20' height='20' fill='green' clip-path='url(#c)'/></svg>";
+    var p = try f.render(src, .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 128, 0, 255 }, px(p, 5, 5));
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 5, 15));
+    try expectColor(.{ 0, 128, 0, 255 }, px(p, 15, 15));
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "gradient href: geometry only from the same kind; clipPath transform outside objectBoundingBox" {
     var f = try Fixture.init();
     defer f.deinit();

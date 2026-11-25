@@ -1340,7 +1340,20 @@ pub const Builder = struct {
         const s = try b.styler.compute(c, parent);
         if (!s.display or !s.visible) return;
         const m = base.pre(b.transformAttr(c, &s));
-        if (s.clip_path != null) b.reportOnce(.unsupported, b.loc(c), "clip-child-clip", "clip-path on a child of <clipPath> is not supported; ignored", .{});
+        // The child's own clip-path, in its user space (like any element's): what it adds
+        // to the clip is clipped by it.
+        var own: ?u32 = null;
+        if (s.clip_path) |id| own = b.buildClip(id, c, &s) catch |e| switch (e) {
+            error.InvalidReference => null,
+            else => |x| return x,
+        };
+        const first_item = items.items.len;
+        defer if (own) |ci| for (items.items[first_item..]) |*item| {
+            if (item.clip == null) {
+                item.clip = ci;
+                item.clip_transform = m;
+            }
+        };
         switch (tag) {
             .path, .rect, .circle, .ellipse, .line, .polyline, .polygon => {
                 if (!try b.shapePath(c, &s)) return;

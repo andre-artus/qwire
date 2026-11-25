@@ -123,6 +123,10 @@ pub const ClipItem = struct {
     path: u32,
     /// Path coordinates to the coordinates of the group the clip is applied to.
     transform: Matrix = .identity,
+    /// The item's own clip (clip-path on a child of <clipPath>), index into
+    /// `Drawing.clips`, with `clip_transform` from that clip's coordinates.
+    clip: ?u32 = null,
+    clip_transform: Matrix = .identity,
 };
 
 pub const Command = union(enum) {
