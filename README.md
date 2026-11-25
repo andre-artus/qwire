@@ -112,7 +112,8 @@ Workflow:
 
 Options: `--filter TEXT`, `--own`, `--resvg [DIR]`, `--limit N`, `--out DIR` (where the
 review page goes; default `zig-out/review`). A copy of the latest build for reviewing while
-work goes on lives in `D:	mp\qwirein`, with `review.cmd` writing to `D:	mp\qwireeview`.
+work goes on lives in `D:/tmp/qwire/bin`, with `review.cmd` writing to `D:/tmp/qwire/review`.
+eview`.
 
 ## Status
 
