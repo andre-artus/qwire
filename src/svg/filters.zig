@@ -188,6 +188,14 @@ pub fn build(b: *Builder, id: []const u8, user: u32, user_style: *const Style) b
         diag.reportFallback(b.diags, .reference, b.loc(user), "'#{s}' is a <{s}>, not a <filter>", .{ id, b.doc.localName(el) }, "not rendered", .{});
         return .hidden;
     }
+    // A filter used again while its own feImage is being drawn (self-reference): ignored
+    // for that element, which is drawn unfiltered (as resvg does).
+    if (b.active.contains(el)) {
+        diag.reportFallback(b.diags, .reference, b.loc(user), "filter '#{s}' refers back to itself through <feImage>", .{id}, "drawn unfiltered", .{});
+        return .unfiltered;
+    }
+    try b.active.put(b.scratch, el, {});
+    defer _ = b.active.remove(el);
     const fs = try b.styler.originalStyle(el);
     const bbox = try b.bboxOf(user, user_style);
 
@@ -707,8 +715,26 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
             try c.add(el, region, lin, .{ .merge = .{ .inputs = inputs } });
         },
         .feImage => {
-            b.reportOnce(.unsupported, b.loc(el), "feImage", "<feImage> is not supported yet; transparent instead", .{});
-            try c.add(el, region, lin, .{ .merge = .{ .inputs = &.{} } });
+            // A drawing of its own: the referenced element (rendered as <use> would, in the
+            // filtered element's user space) or an image fitted into the subregion.
+            const saved = b.d.commands;
+            b.d.commands = .empty;
+            errdefer b.d.commands = saved;
+            const href = attrs.trim(b.doc.attr(el, "href") orelse "");
+            if (href.len > 1 and href[0] == '#') {
+                if (b.doc.byId(href[1..])) |target| {
+                    // Drawn at the subregion's origin (resvg and browsers).
+                    const ps: Style = if (b.doc.parent(target)) |p| (try b.styler.originalStyle(p)).* else b.styler.initial();
+                    try b.renderElement(target, &ps, draw.Matrix.translate(region.x, region.y));
+                } else diag.reportFallback(b.diags, .reference, b.loc(el), "<feImage> refers to '{s}', which doesn't exist", .{href}, "transparent instead", .{});
+            } else if (try b.loadImage(el, href)) |px_in| {
+                var px = px_in;
+                defer px.deinit(b.gpa);
+                try b.placeImage(px, region, b.aspectRatio(el), s.pixelated, .identity);
+            }
+            const cmds = b.d.commands.items;
+            b.d.commands = saved;
+            try c.add(el, region, lin, .{ .image = .{ .commands = cmds } });
         },
         else => return .skipped,
     }

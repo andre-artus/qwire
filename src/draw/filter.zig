@@ -59,6 +59,9 @@ pub const Op = union(enum) {
     displacement: struct { in: Input, in2: Input, scale: f32, x_channel: u32, y_channel: u32 },
     convolve: struct { in: Input, order_x: u32, order_y: u32, kernel: []const f32, divisor: f32, bias: f32, target_x: i32, target_y: i32, preserve_alpha: bool, wrap: bool },
     lighting: struct { in: Input, specular: bool, surface_scale: f32, constant: f32, exponent: f32, color: Color, light: Light },
+    /// feImage: a drawing (an image placed in the subregion, or a referenced element), in the
+    /// filtered element's user space. The player records it and passes it in.
+    image: struct { commands: []const @import("drawing.zig").Command },
 };
 
 pub const Primitive = struct {
@@ -186,7 +189,8 @@ pub const Graph = struct {
         return self.out(e);
     }
 
-    pub fn build(self: *Graph, f: *const Filter, raw_source: *d2d.Image) Error!*d2d.Image {
+    /// `images[i]` is the recorded drawing of primitive i when it's an feImage.
+    pub fn build(self: *Graph, f: *const Filter, raw_source: *d2d.Image, images: []const ?*d2d.Image) Error!*d2d.Image {
         const source = try self.pad(raw_source, f.region);
         var results: std.ArrayList(Result) = .empty;
         defer results.deinit(self.gpa);
@@ -388,6 +392,12 @@ pub const Graph = struct {
                     break :blk try self.out(e);
                 },
                 .lighting => |o| try self.lighting(try ctx.get(o.in), o, p.linear),
+                .image => blk: {
+                    const idx = results.items.len;
+                    const img = (if (idx < images.len) images[idx] else null) orelse break :blk try self.transparent();
+                    // Images are sRGB; convert if the primitive works in linearRGB.
+                    break :blk if (p.linear) try self.convert(img, true) else img;
+                },
             };
             const cropped = try self.crop(img, p.region);
             last = .{ .img = cropped, .linear = p.linear };

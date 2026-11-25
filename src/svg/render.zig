@@ -220,7 +220,7 @@ pub const Builder = struct {
         if (grouped) try b.d.add(.pop);
     }
 
-    fn aspectRatio(b: *Builder, el: u32) attrs.AspectRatio {
+    pub fn aspectRatio(b: *Builder, el: u32) attrs.AspectRatio {
         const v = b.doc.attr(el, "preserveAspectRatio") orelse return .{};
         return attrs.parseAspectRatio(v) orelse {
             diag.report(b.diags, .invalid_value, b.loc(el), "invalid preserveAspectRatio=\"{s}\"; using xMidYMid meet", .{v});
@@ -530,65 +530,7 @@ pub const Builder = struct {
 
     fn renderImage(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
         const href = attrs.trim(b.doc.attr(el, "href") orelse return);
-        if (href.len == 0) return;
-        const wic = b.wic orelse {
-            b.reportOnce(.host, b.loc(el), "no-wic", "images can't be decoded: WIC is unavailable (COM not initialised?); not rendered", .{});
-            return;
-        };
-        var owned: ?[]u8 = null;
-        defer if (owned) |o| b.gpa.free(o);
-        var bytes: []const u8 = undefined;
-        if (std.ascii.startsWithIgnoreCase(href, "data:")) {
-            const comma = std.mem.indexOfScalar(u8, href, ',') orelse {
-                diag.report(b.diags, .invalid_value, b.loc(el), "malformed data URI in <image>; not rendered", .{});
-                return;
-            };
-            const meta = href[5..comma];
-            if (std.ascii.findIgnoreCase(meta, "svg") != null) {
-                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
-                return;
-            }
-            const payload = href[comma + 1 ..];
-            if (std.ascii.endsWithIgnoreCase(meta, ";base64")) {
-                // Base64 with any whitespace removed.
-                const clean = try b.scratch.alloc(u8, payload.len);
-                var n: usize = 0;
-                for (payload) |c| if (!attrs.isWs(c)) {
-                    clean[n] = c;
-                    n += 1;
-                };
-                const dec = std.base64.standard.Decoder;
-                const trimmed = std.mem.trimEnd(u8, clean[0..n], "=");
-                const out = try b.scratch.alloc(u8, dec.calcSizeUpperBound(trimmed.len) catch trimmed.len);
-                const len = std.base64.standard_no_pad.Decoder.calcSizeForSlice(trimmed) catch {
-                    diag.report(b.diags, .invalid_value, b.loc(el), "invalid base64 in <image> data URI; not rendered", .{});
-                    return;
-                };
-                std.base64.standard_no_pad.Decoder.decode(out[0..len], trimmed) catch {
-                    diag.report(b.diags, .invalid_value, b.loc(el), "invalid base64 in <image> data URI; not rendered", .{});
-                    return;
-                };
-                bytes = out[0..len];
-            } else bytes = payload;
-        } else {
-            const r = b.resolver orelse {
-                diag.reportFallback(b.diags, .host, b.loc(el), "external image '{s}'", .{href}, "not loaded (the host gave no resolver)", .{});
-                return;
-            };
-            owned = r.read(r.context, href, b.gpa) orelse {
-                diag.reportFallback(b.diags, .reference, b.loc(el), "image '{s}' couldn't be loaded", .{href}, "not rendered", .{});
-                return;
-            };
-            if (std.ascii.endsWithIgnoreCase(href, ".svg") or std.ascii.endsWithIgnoreCase(href, ".svgz")) {
-                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
-                return;
-            }
-            bytes = owned.?;
-        }
-        var px = wic.decode(b.gpa, bytes, 64 * 1024 * 1024) catch |e| {
-            diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image can't be decoded ({t})", .{e}, "not rendered", .{});
-            return;
-        };
+        var px = try b.loadImage(el, href) orelse return;
         defer px.deinit(b.gpa);
         const iw: f32 = @floatFromInt(px.width);
         const ih: f32 = @floatFromInt(px.height);
@@ -602,18 +544,89 @@ pub const Builder = struct {
         if (has_w and !has_h) h = w * ih / iw;
         if (has_h and !has_w) w = h * iw / ih;
         if (!(w > 0) or !(h > 0) or !s.visible) return;
-        const ar = b.aspectRatio(el);
-        const vbt = attrs.viewBoxTransform(.{ .x = 0, .y = 0, .w = iw, .h = ih }, ar, w, h);
+        try b.placeImage(px, .{ .x = x, .y = y, .w = w, .h = h }, b.aspectRatio(el), s.pixelated, m);
+    }
+
+    /// Decodes the image `href` refers to (a data URI, or a file through the host's
+    /// resolver), or reports why it can't. The caller frees the pixels with `b.gpa`.
+    pub fn loadImage(b: *Builder, el: u32, href: []const u8) Error!?win.wic.Pixels {
+        if (href.len == 0) return null;
+        const wic = b.wic orelse {
+            b.reportOnce(.host, b.loc(el), "no-wic", "images can't be decoded: WIC is unavailable (COM not initialised?); not rendered", .{});
+            return null;
+        };
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| b.gpa.free(o);
+        var bytes: []const u8 = undefined;
+        if (std.ascii.startsWithIgnoreCase(href, "data:")) {
+            const comma = std.mem.indexOfScalar(u8, href, ',') orelse {
+                diag.report(b.diags, .invalid_value, b.loc(el), "malformed data URI in <{s}>; not rendered", .{b.doc.localName(el)});
+                return null;
+            };
+            const meta = href[5..comma];
+            if (std.ascii.findIgnoreCase(meta, "svg") != null) {
+                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
+                return null;
+            }
+            const payload = href[comma + 1 ..];
+            if (std.ascii.endsWithIgnoreCase(meta, ";base64")) {
+                // Base64 with any whitespace removed.
+                const clean = try b.scratch.alloc(u8, payload.len);
+                var n: usize = 0;
+                for (payload) |c| if (!attrs.isWs(c)) {
+                    clean[n] = c;
+                    n += 1;
+                };
+                const trimmed = std.mem.trimEnd(u8, clean[0..n], "=");
+                const len = std.base64.standard_no_pad.Decoder.calcSizeForSlice(trimmed) catch {
+                    diag.report(b.diags, .invalid_value, b.loc(el), "invalid base64 in a data URI; not rendered", .{});
+                    return null;
+                };
+                const out = try b.scratch.alloc(u8, len);
+                std.base64.standard_no_pad.Decoder.decode(out, trimmed) catch {
+                    diag.report(b.diags, .invalid_value, b.loc(el), "invalid base64 in a data URI; not rendered", .{});
+                    return null;
+                };
+                bytes = out;
+            } else bytes = payload;
+        } else {
+            const r = b.resolver orelse {
+                diag.reportFallback(b.diags, .host, b.loc(el), "external image '{s}'", .{href}, "not loaded (the host gave no resolver)", .{});
+                return null;
+            };
+            owned = r.read(r.context, href, b.gpa) orelse {
+                diag.reportFallback(b.diags, .reference, b.loc(el), "image '{s}' couldn't be loaded", .{href}, "not rendered", .{});
+                return null;
+            };
+            if (std.ascii.endsWithIgnoreCase(href, ".svg") or std.ascii.endsWithIgnoreCase(href, ".svgz")) {
+                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
+                return null;
+            }
+            bytes = owned.?;
+        }
+        return wic.decode(b.gpa, bytes, 64 * 1024 * 1024) catch |e| {
+            diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image can't be decoded ({t})", .{e}, "not rendered", .{});
+            return null;
+        };
+    }
+
+    /// Draws decoded pixels into `frame` (user space) with preserveAspectRatio, clipped to
+    /// the frame when they overflow it (slice).
+    pub fn placeImage(b: *Builder, px: win.wic.Pixels, frame: Rect, ar: attrs.AspectRatio, nearest: bool, m: Matrix) Error!void {
+        const iw: f32 = @floatFromInt(px.width);
+        const ih: f32 = @floatFromInt(px.height);
+        if (!(frame.w > 0) or !(frame.h > 0) or px.width == 0 or px.height == 0) return;
+        const vbt = attrs.viewBoxTransform(.{ .x = 0, .y = 0, .w = iw, .h = ih }, ar, frame.w, frame.h);
         const dest = (Rect{ .x = 0, .y = 0, .w = iw, .h = ih }).transform(vbt);
-        const placed: Rect = .{ .x = dest.x + x, .y = dest.y + y, .w = dest.w, .h = dest.h };
+        const placed: Rect = .{ .x = dest.x + frame.x, .y = dest.y + frame.y, .w = dest.w, .h = dest.h };
         const pixels = try b.alloc().dupe(u8, px.data);
         const ii = try b.d.addImage(.{ .width = px.width, .height = px.height, .pixels = pixels });
-        const overflows = placed.x < x - 0.01 or placed.y < y - 0.01 or placed.right() > x + w + 0.01 or placed.bottom() > y + h + 0.01;
+        const overflows = placed.x < frame.x - 0.01 or placed.y < frame.y - 0.01 or placed.right() > frame.right() + 0.01 or placed.bottom() > frame.bottom() + 0.01;
         if (overflows) {
-            const clip = try b.rectClip(.{ .x = x, .y = y, .w = w, .h = h });
+            const clip = try b.rectClip(frame);
             try b.d.add(.{ .push = .{ .clip = clip, .transform = m } });
         }
-        try b.d.add(.{ .image = .{ .image = ii, .dest = placed, .nearest = s.pixelated, .transform = m } });
+        try b.d.add(.{ .image = .{ .image = ii, .dest = placed, .nearest = nearest, .transform = m } });
         if (overflows) try b.d.add(.pop);
     }
 

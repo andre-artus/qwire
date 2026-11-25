@@ -412,7 +412,22 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             // ...and draw it through the filter's effect graph.
             var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = fg.transform.then(s.base) };
             defer graph.release();
-            const output = try graph.build(&d.filters.items[fg.filter], list.image());
+            // feImage drawings, recorded in device space like the content.
+            const flt = &d.filters.items[fg.filter];
+            var images: [64]?*d2d.Image = @splat(null);
+            var image_lists: [64]?*d2d.CommandList = @splat(null);
+            defer for (image_lists) |x| if (x) |l| win.release(l);
+            for (flt.primitives, 0..) |p, k| {
+                if (k >= images.len) break;
+                if (p.op != .image) continue;
+                var sub = s.*;
+                sub.cmds = p.op.image.commands;
+                sub.base = fg.transform.then(s.base); // the filtered element's user space
+                const il = try recordRange(&sub, rec, 0, p.op.image.commands.len, aux, level);
+                image_lists[k] = il;
+                images[k] = il.image();
+            }
+            const output = try graph.build(flt, list.image(), &images);
             dc.setTransform(.identity);
             dc.drawImage(output);
         },
