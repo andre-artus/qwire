@@ -7,7 +7,11 @@
 //! `textPath` puts glyphs along a path: each glyph's midpoint at its distance along the path,
 //! rotated to the tangent there; glyphs off either end aren't drawn (SVG 2 §11.8).
 //!
-//! Not yet: bidirectional reordering, vertical text, textPath
+//! Vertical text is laid out as horizontal text in a frame turned 90° clockwise: other
+//! scripts come out sideways, and CJK characters are drawn upright with DirectWrite's
+//! sideways glyph runs (vertical advances and forms), all on the central baseline.
+//!
+//! Not yet: textPath
 //! `method="stretch"`. Each is reported when it occurs.
 
 const std = @import("std");
@@ -56,6 +60,8 @@ const Char = struct {
     sized: bool = false,
     /// Resolved bidi embedding level: odd is right to left.
     level: u8 = 0,
+    /// Vertical text: drawn upright (CJK), not sideways.
+    upright: bool = false,
     px: f32 = 0,
     py: f32 = 0,
     /// Vertical shift from baseline alignment, already in py.
@@ -444,6 +450,17 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         }
     }
 
+    // Vertical text: positions into the frame turned 90° clockwise (inline along its x).
+    const vertical = root_style.vertical;
+    if (vertical) for (chars) |*ch| {
+        const gx = ch.x;
+        const gdx = ch.dx;
+        ch.x = ch.y;
+        ch.y = if (gx) |v| -v else null;
+        ch.dx = ch.dy;
+        ch.dy = -gdx;
+    };
+
     // Chunks: absolute positions and textPath edges start new ones (SVG 2 §11.8.3).
     {
         var chunk: u32 = 0;
@@ -468,7 +485,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
     var face_cache: std.AutoHashMapUnmanaged(usize, *font.Face) = .empty;
     for (chars) |*ch| {
         const st = ch.style;
-        if (st.vertical) b.reportOnceText(el, "vertical", "vertical writing-mode is not supported yet; drawn horizontally");
+        ch.upright = vertical and isUpright(ch.cp);
         const base = face_cache.get(@intFromPtr(st)) orelse blk: {
             const f = try b.fonts.match(st.font_family, st.font_weight, st.font_style, b.diags, b.doc.location(el));
             try face_cache.put(b.scratch, @intFromPtr(st), f);
@@ -531,7 +548,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             } else try units.append(b.scratch, @intCast(ch.cp));
         }
         const st = run[0].style;
-        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning, .locale = st.lang, .rtl = run[0].level & 1 == 1 });
+        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning, .locale = st.lang, .rtl = run[0].level & 1 == 1, .sideways = run[0].upright });
         const base: u32 = @intCast(glyphs.items.len);
         try glyphs.appendSlice(b.scratch, shaped.glyphs);
         try advances.appendSlice(b.scratch, shaped.advances);
@@ -634,7 +651,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             x += chunk[v].dx;
             y += chunk[v].dy;
             ch.px = x;
-            ch.py = y + baselineShift(ch, root_style);
+            ch.py = y + baselineShift(ch, root_style, vertical);
             // letter-spacing applies per cluster (typographic character unit).
             if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing + ch.extra;
             if (ch.cp == ' ') x += ch.style.word_spacing;
@@ -644,6 +661,16 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         const v0 = chunk[order.items[0]];
         const v1 = chunk[order.items[order.items.len - 1]];
         prev_end = finishChunk(chunk, paths, @max(v1.px + v1.advance - v0.px, 0));
+        // Path text comes out in user space: back into the turned frame for vertical text.
+        if (vertical and chunk[0].path != null) {
+            for (chunk) |*ch| {
+                const gx = ch.px;
+                ch.px = ch.py;
+                ch.py = -gx;
+                if (ch.rotate) |ang| ch.rotate = ang - 90;
+            }
+            if (prev_end) |pe| prev_end = .{ .x = pe.y, .y = -pe.x };
+        }
         i = e;
     }
 
@@ -655,6 +682,9 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         const desc = @as(f32, @floatFromInt(ch.face.metrics.descent)) * sc;
         box = Rect.unite(box, .{ .x = ch.px, .y = ch.py - asc, .w = ch.advance, .h = asc + desc });
     }
+    if (vertical) if (box) |bx| {
+        box = bx.transform(Matrix.rotate(90));
+    };
     return .{ .chars = chars, .glyphs = glyphs.items, .advances = advances.items, .offsets = offsets.items, .bbox = box };
 }
 
@@ -696,7 +726,7 @@ fn finishChunk(chunk: []Char, paths: []TextPath, width: f32) ?draw.Point {
 fn sameRun(start: Char, c: Char) bool {
     // Shaping runs break only where shaping's inputs change. Positions (x, y, dx, dy, rotate)
     // apply to the shaped result, as browsers do, so "Te" keeps its kerning under dx.
-    if (c.face != start.face or c.level != start.level) return false;
+    if (c.face != start.face or c.level != start.level or c.upright != start.upright) return false;
     // Right-to-left text is reordered within its chunk, so its runs stay inside one.
     if (c.level & 1 == 1 and c.chunk != start.chunk) return false;
     const a = start.style;
@@ -764,6 +794,18 @@ fn visualOrder(a: std.mem.Allocator, chunk: []const Char, out: *std.ArrayList(us
     }
 }
 
+/// Characters drawn upright in vertical text (Unicode Vertical_Orientation U or Tu, roughly):
+/// CJK ideographs, kana, Hangul, Bopomofo, CJK symbols and punctuation, full-width forms,
+/// emoji.
+fn isUpright(cp: u21) bool {
+    return (cp >= 0x1100 and cp <= 0x11FF) or (cp >= 0x2E80 and cp <= 0x2FFF) or
+        (cp >= 0x3000 and cp <= 0x9FFF) or (cp >= 0xA960 and cp <= 0xA97F) or
+        (cp >= 0xAC00 and cp <= 0xD7FF) or (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFE10 and cp <= 0xFE1F) or (cp >= 0xFE30 and cp <= 0xFE4F) or
+        (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or
+        (cp >= 0x1F000 and cp <= 0x1FAFF) or (cp >= 0x20000 and cp <= 0x3FFFF);
+}
+
 /// Strong right-to-left characters (Hebrew, Arabic, Syriac, Thaana, N'Ko and their forms).
 fn isRtl(cp: u21) bool {
     return (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or (cp >= 0x1E800 and cp <= 0x1EFFF);
@@ -771,7 +813,7 @@ fn isRtl(cp: u21) bool {
 
 /// The vertical offset (y down) of a character's glyph from the text's position: the chosen
 /// baseline is put on the position, then baseline-shift moves it.
-fn baselineShift(ch: *const Char, text_style: *const Style) f32 {
+fn baselineShift(ch: *const Char, text_style: *const Style, vertical: bool) f32 {
     const st = ch.style;
     const f = ch.face;
     const sc = f.scale(st.font_size);
@@ -780,7 +822,10 @@ fn baselineShift(ch: *const Char, text_style: *const Style) f32 {
     const xh = @as(f32, @floatFromInt(f.metrics.x_height)) * sc;
     // alignment-baseline wins over dominant-baseline (resvg and browsers apply it on <text>
     // too, though SVG 1.1 lists only tspan and the like).
-    const baseline = if (st.alignment_baseline != .auto) st.alignment_baseline else if (st.dominant_baseline != .auto) st.dominant_baseline else text_style.dominant_baseline;
+    var baseline = if (st.alignment_baseline != .auto) st.alignment_baseline else if (st.dominant_baseline != .auto) st.dominant_baseline else text_style.dominant_baseline;
+    // Vertical text sits on the central baseline (CSS Writing Modes §4.2). DirectWrite's
+    // sideways runs centre upright glyphs on it already.
+    if (vertical and baseline == .auto) baseline = if (ch.upright) .alphabetic else .central;
     // How far the chosen baseline is above the alphabetic one.
     const above: f32 = switch (baseline) {
         .auto, .alphabetic => 0,
@@ -808,7 +853,7 @@ fn runEnd(chars: []const Char, i: usize) usize {
     while (j < chars.len) : (j += 1) {
         const a = chars[j - 1];
         const c = chars[j];
-        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden or c.stretch != a.stretch or c.level != a.level) break;
+        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden or c.stretch != a.stretch or c.level != a.level or c.upright != a.upright) break;
         if (c.rotate != null and c.rotate.? != 0) break;
     }
     return j;
@@ -817,8 +862,10 @@ fn runEnd(chars: []const Char, i: usize) usize {
 pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!void {
     const lay = try layout(b, el, s);
     if (lay.chars.len == 0) return;
+    // The frame glyphs are laid out in (turned for vertical text).
+    const fm = if (s.vertical) m.pre(Matrix.rotate(90)) else m;
     // Underlines and overlines go under the text, line-through over it (CSS Text Decoration).
-    try decorations(b, lay, el, s, m, .under);
+    try decorations(b, lay, el, s, m, fm, .under);
     const a = b.alloc();
     var i: usize = 0;
     while (i < lay.chars.len) {
@@ -868,11 +915,11 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             }
         }
         var origin: draw.Point = .{ .x = run[0].px + if (rtl) run[0].advance else 0, .y = run[0].py };
-        var tm = m;
+        var tm = fm;
         const rotated = run[0].rotate != null and run[0].rotate.? != 0;
         if (rotated or run[0].stretch != 1) {
             // The glyphs' own space: rotated about, and stretched from, the left edge.
-            tm = m.pre(Matrix.translate(run[0].px, run[0].py));
+            tm = fm.pre(Matrix.translate(run[0].px, run[0].py));
             if (rotated) tm = tm.pre(Matrix.rotate(run[0].rotate.?));
             if (run[0].stretch != 1) tm = tm.pre(Matrix.scale(run[0].stretch, 1));
             origin = .{ .x = if (rtl) run[0].advance / run[0].stretch else 0, .y = 0 };
@@ -881,12 +928,12 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             .fill => if (try b.paintFor(st.fill, st, lay.bbox, el, m)) |user_paint| {
                 const paint = try b.localPaint(user_paint, m, tm);
                 const face_index = try b.d.addFace(run[0].face.face);
-                const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets, .rtl = rtl });
+                const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets, .rtl = rtl, .sideways = run[0].upright });
                 try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm } });
             },
             .stroke => if (st.stroke != .none) {
                 b.pb.reset();
-                try font.outline(run[0].face.face, st.font_size, glyph_ids, advances, offsets, b.gpa, &b.pb, Matrix.translate(origin.x, origin.y), .{ .rtl = rtl });
+                try font.outline(run[0].face.face, st.font_size, glyph_ids, advances, offsets, b.gpa, &b.pb, Matrix.translate(origin.x, origin.y), .{ .rtl = rtl, .sideways = run[0].upright });
                 if (b.pb.verbs.items.len == 0) continue;
                 const path = try b.pb.finish(a, .nonzero);
                 const pi = try b.d.addPath(path);
@@ -895,7 +942,7 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             .markers => {},
         };
     }
-    try decorations(b, lay, el, s, m, .over);
+    try decorations(b, lay, el, s, m, fm, .over);
 }
 
 fn hasDecorator(list: []const style_mod.Decorator, st: *const Style) bool {
@@ -907,7 +954,7 @@ fn hasDecorator(list: []const style_mod.Decorator, st: *const Style) bool {
 /// and textPath), merged into one rectangle along straight stretches. Lines a <text>'s
 /// ancestors declare are painted like the text; a tspan's like that tspan. Position and
 /// thickness come from each character's font.
-fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, layer: enum { under, over }) build_mod.Error!void {
+fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, fm: Matrix, layer: enum { under, over }) build_mod.Error!void {
     const outside = s.decorations.len - @intFromBool(s.text_decoration.any());
     var seen: std.ArrayList(style_mod.Decorator) = .empty;
     var first_index: std.ArrayList(usize) = .empty;
@@ -972,10 +1019,11 @@ fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, la
             const path = try b.pb.finish(b.alloc(), .nonzero);
             const pi = try b.d.addPath(path);
             for (paint_style.paint_order) |item| switch (item) {
-                .fill => if (try b.paintFor(paint_style.fill, paint_style, lay.bbox, el, m)) |paint| {
-                    try b.d.add(.{ .fill = .{ .path = pi, .paint = paint, .opacity = paint_style.fill_opacity, .transform = m } });
+                .fill => if (try b.paintFor(paint_style.fill, paint_style, lay.bbox, el, m)) |user_paint| {
+                    const paint = try b.localPaint(user_paint, m, fm);
+                    try b.d.add(.{ .fill = .{ .path = pi, .paint = paint, .opacity = paint_style.fill_opacity, .transform = fm } });
                 },
-                .stroke => if (paint_style.stroke != .none) try b.strokePath(pi, path, paint_style, lay.bbox, el, m),
+                .stroke => if (paint_style.stroke != .none) try b.strokePath(pi, path, paint_style, lay.bbox, el, fm),
                 .markers => {},
             };
         }
@@ -1000,7 +1048,7 @@ pub fn outlinePath(b: *Builder, el: u32, s: *const Style) build_mod.Error!?u32 {
     defer all.deinit(b.gpa);
     for (lay.chars) |ch| {
         if (ch.cp == ' ' or ch.gn == 0 or ch.hidden or !ch.style.visible) continue;
-        var m = Matrix.translate(ch.px, ch.py);
+        var m = (if (s.vertical) Matrix.rotate(90) else Matrix.identity).pre(Matrix.translate(ch.px, ch.py));
         if (ch.rotate) |r| m = m.pre(Matrix.rotate(r));
         if (ch.stretch != 1) m = m.pre(Matrix.scale(ch.stretch, 1));
         const g = lay.glyphs[ch.g0..][0..ch.gn];
@@ -1012,7 +1060,7 @@ pub fn outlinePath(b: *Builder, el: u32, s: *const Style) build_mod.Error!?u32 {
             for (adv) |v| w += v;
             m = m.pre(Matrix.translate(w, 0));
         }
-        try font.outline(ch.face.face, ch.style.font_size, g, adv, off, b.gpa, &all, m, .{ .rtl = rtl });
+        try font.outline(ch.face.face, ch.style.font_size, g, adv, off, b.gpa, &all, m, .{ .rtl = rtl, .sideways = ch.upright });
     }
     if (all.verbs.items.len == 0) return null;
     return try b.d.addPath(try all.finish(b.alloc(), s.clip_rule));

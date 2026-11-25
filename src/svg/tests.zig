@@ -397,6 +397,39 @@ test "textLength: spacing and spacingAndGlyphs reach the length; an inner one wi
     try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
 }
 
+test "vertical text: a column centred on x, CJK upright, Latin sideways" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>
+        \\<text x='40' y='10' font-family='Yu Gothic' font-size='30' writing-mode='tb'>日本</text>
+        \\<text x='120' y='10' font-family='Arial' font-size='30' writing-mode='tb'>HHHH</text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    const Box = struct { x0: usize, x1: usize, y0: usize, y1: usize };
+    const ink = struct {
+        fn box(pm: svg.Pixmap, xa: usize, xb: usize) Box {
+            var r: Box = .{ .x0 = pm.width, .x1 = 0, .y0 = pm.height, .y1 = 0 };
+            for (0..pm.height) |y| for (xa..xb) |x| {
+                if (pm.data[(y * pm.width + x) * 4 + 3] > 128) {
+                    r = .{ .x0 = @min(r.x0, x), .x1 = @max(r.x1, x), .y0 = @min(r.y0, y), .y1 = @max(r.y1, y) };
+                }
+            };
+            return r;
+        }
+    }.box;
+    // Two upright ideographs: about 30 wide, 60 tall, centred on x = 40.
+    const cjk = ink(p, 0, 80);
+    try testing.expect(cjk.y1 - cjk.y0 > 45 and cjk.x1 - cjk.x0 < 32);
+    try testing.expect(@abs(@as(f32, @floatFromInt(cjk.x0 + cjk.x1)) / 2 - 40) < 3);
+    // Four sideways H's: a column about 22 wide (cap height), over 70 tall, centred near x = 120.
+    const lat = ink(p, 80, 200);
+    try testing.expect(lat.y1 - lat.y0 > 70 and lat.x1 - lat.x0 < 26);
+    try testing.expect(@abs(@as(f32, @floatFromInt(lat.x0 + lat.x1)) / 2 - 120) < 6);
+    try testing.expect(!f.diags.has(.unsupported));
+}
+
 test "textPath: glyphs follow the path, text off its end isn't drawn" {
     var f = try Fixture.init();
     defer f.deinit();

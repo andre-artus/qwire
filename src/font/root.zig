@@ -44,6 +44,9 @@ pub const Options = struct {
     /// Families tried, in order, before the system fallback when a font lacks a character
     /// (substitutions from them are still reported). Families not installed are skipped.
     fallback: []const []const u8 = &.{},
+    /// Family names that stand for another installed family ({ name, installed }), e.g. a
+    /// family renamed between releases. Matched ignoring case.
+    aliases: []const [2][]const u8 = &.{},
 };
 
 /// A resolved font: one face of one family, at a weight and style.
@@ -127,7 +130,11 @@ pub const Fonts = struct {
     /// The face for one family name (a generic keyword is mapped first), or null if not
     /// installed. Cached.
     pub fn family(self: *Fonts, name: []const u8, weight: u16, style: Style) Error!?*Face {
-        const real = self.options.generic.lookup(name) orelse name;
+        var real = self.options.generic.lookup(name) orelse name;
+        for (self.options.aliases) |al| if (std.ascii.eqlIgnoreCase(al[0], real)) {
+            real = al[1];
+            break;
+        };
         AcquireSRWLockExclusive(&self.lock);
         defer ReleaseSRWLockExclusive(&self.lock);
         var lower_buf: [128]u8 = undefined;
@@ -277,6 +284,8 @@ pub const ShapeOptions = struct {
     /// Standard and contextual ligatures (CSS turns them off when letter-spacing is set).
     ligatures: bool = true,
     rtl: bool = false,
+    /// Upright glyphs in vertical text: vertical advances and forms (the `vert` feature).
+    sideways: bool = false,
 };
 
 /// Shaped text: glyphs with their advances and offsets (DIPs at the given size), and for each
@@ -352,7 +361,7 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
         while (true) {
             gids = try fonts.gpa.realloc(gids, max);
             gprops = try fonts.gpa.realloc(gprops, max);
-            const hr = fonts.analyzer.vtbl.GetGlyphs(fonts.analyzer, t.ptr, n, face.face, win.base.FALSE, @intFromBool(options.rtl), &run.analysis, locale, null, if (nf > 0) &tf_ptrs else null, if (nf > 0) &range_len else null, if (nf > 0) 1 else 0, max, cmap.ptr, tprops.ptr, gids.ptr, gprops.ptr, &count);
+            const hr = fonts.analyzer.vtbl.GetGlyphs(fonts.analyzer, t.ptr, n, face.face, @intFromBool(options.sideways), @intFromBool(options.rtl), &run.analysis, locale, null, if (nf > 0) &tf_ptrs else null, if (nf > 0) &range_len else null, if (nf > 0) 1 else 0, max, cmap.ptr, tprops.ptr, gids.ptr, gprops.ptr, &count);
             if (hr == dw.E_NOT_SUFFICIENT_BUFFER and max < 1 << 20) {
                 max *= 2;
                 continue;
@@ -364,7 +373,7 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
         defer fonts.gpa.free(adv);
         const off = try fonts.gpa.alloc(win.d2d.GlyphOffset, count);
         defer fonts.gpa.free(off);
-        try dw.check(fonts.analyzer.vtbl.GetGlyphPlacements(fonts.analyzer, t.ptr, cmap.ptr, tprops.ptr, n, gids.ptr, gprops.ptr, count, face.face, size, win.base.FALSE, @intFromBool(options.rtl), &run.analysis, locale, if (nf > 0) &tf_ptrs else null, if (nf > 0) &range_len else null, if (nf > 0) 1 else 0, adv.ptr, off.ptr));
+        try dw.check(fonts.analyzer.vtbl.GetGlyphPlacements(fonts.analyzer, t.ptr, cmap.ptr, tprops.ptr, n, gids.ptr, gprops.ptr, count, face.face, size, @intFromBool(options.sideways), @intFromBool(options.rtl), &run.analysis, locale, if (nf > 0) &tf_ptrs else null, if (nf > 0) &range_len else null, if (nf > 0) 1 else 0, adv.ptr, off.ptr));
         const base_index: u32 = @intCast(all_glyphs.items.len);
         for (cmap, 0..) |c, k| out.clusters[run.start + k] = base_index + c;
         try all_glyphs.appendSlice(arena, gids[0..count]);

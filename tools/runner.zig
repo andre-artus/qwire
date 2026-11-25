@@ -19,6 +19,10 @@ const compare = @import("compare.zig");
 const FileResolver = @import("resolver.zig").FileResolver;
 
 /// The families of resvg's tests/fonts, in the order its font database loads them.
+/// The suite's M+ 1p is an older release, named "Mplus 1p"; Google Fonts installs it as
+/// "M PLUS 1p".
+pub const resvg_font_aliases = [_][2][]const u8{.{ "Mplus 1p", "M PLUS 1p" }};
+
 pub const resvg_test_fonts = [_][]const u8{
     "Amiri",                "M PLUS 1p",            "Noto Mono",       "Noto Sans",
     "Noto Sans Devanagari", "Noto Sans Malayalam",  "Noto Serif",      "Noto Znamenny Musical Notation",

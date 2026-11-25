@@ -51,12 +51,14 @@ pub const Context = struct {
         default_family: []const u8 = "Times New Roman",
         /// Families tried before the system fallback (see font.Options.fallback).
         fallback: []const []const u8 = &.{},
+        /// Family names standing for other installed families (see font.Options.aliases).
+        aliases: []const [2][]const u8 = &.{},
     };
 
     /// COM must be initialised on the thread (CoInitializeEx) for `<image>` support.
     pub fn init(gpa: std.mem.Allocator, options: Options) font.Fonts.Error!Context {
         return .{
-            .fonts = try font.Fonts.init(gpa, .{ .dwrite = options.dwrite, .generic = options.generic, .default_family = options.default_family, .fallback = options.fallback }),
+            .fonts = try font.Fonts.init(gpa, .{ .dwrite = options.dwrite, .generic = options.generic, .default_family = options.default_family, .fallback = options.fallback, .aliases = options.aliases }),
             .wic = win.wic.Factory.create() catch null,
         };
     }

@@ -290,6 +290,7 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
         },
         // resvg falls back through its test fonts (in their file order) before anything else.
         .fallback = &runner.resvg_test_fonts,
+        .aliases = &runner.resvg_font_aliases,
     });
     defer resvg_ctx.deinit();
     var renderer = try draw.Renderer.init(.{});
