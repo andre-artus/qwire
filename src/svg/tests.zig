@@ -366,6 +366,22 @@ test "masks: luminance, alpha, region, and under rotation plus scale" {
     try expectColor(.{ 0, 255, 0, 255 }, px(q, 20, 28));
 }
 
+test "CSS filter functions and chains" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<rect width='10' height='10' fill='red' filter='grayscale(1)'/>
+        \\<rect x='10' width='10' height='10' fill='red' filter='opacity(0.5) invert(1)'/>
+        \\<rect y='10' width='10' height='10' fill='red' filter='hue-rotate(45)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    const g = px(p, 5, 5);
+    try testing.expect(g[0] == g[1] and g[1] == g[2] and g[0] > 40 and g[0] < 80); // grey
+    try expectColor(.{ 0, 255, 255, 128 }, px(p, 15, 5)); // inverted, half transparent
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 5, 15)); // invalid (no unit): ignored
+}
+
 test "filters: flood, offset, composite, blur and an empty filter" {
     var f = try Fixture.init();
     defer f.deinit();

@@ -13,6 +13,7 @@ const Builder = build_mod.Builder;
 const Style = style_mod.Style;
 const Rect = draw.Rect;
 const F = draw.filter;
+const Token = css.Token;
 
 pub const Outcome = union(enum) {
     /// Draw the element without a filter (bad reference; reported).
@@ -245,6 +246,262 @@ fn parsePair(v: []const u8) ?[2]f32 {
     const y = sc.number() orelse return null;
     if (!sc.atEnd()) return null;
     return .{ x, y };
+}
+
+// ------------------------------------------------------------------ filter chains
+
+/// A `filter` chain (url() references and CSS filter functions), each step taking the
+/// previous step's result as its source.
+pub fn buildList(b: *Builder, items: []const style_mod.FilterItem, user: u32, user_style: *const Style) build_mod.Error!Outcome {
+    if (items.len == 1 and items[0] == .url) return build(b, items[0].url, user, user_style);
+    const a = b.alloc();
+    const bbox = try b.bboxOf(user, user_style) orelse return .hidden;
+    var prims: std.ArrayList(F.Primitive) = .empty;
+    var region: Rect = bbox;
+    var current: F.Input = .source_graphic;
+    // The function equivalents run in sRGB, as browsers and resvg do; url() filters keep
+    // their own color-interpolation-filters.
+    const linear = false;
+    for (items) |item| switch (item) {
+        .url => |id| {
+            // In a list, a reference to nothing is skipped (alone, it hides the element).
+            const target = b.doc.byId(id);
+            if (target == null or b.doc.tag(target.?) != .filter) {
+                diag.reportFallback(b.diags, .reference, b.loc(user), "filter '#{s}' doesn't exist", .{id}, "skipped in the filter list", .{});
+                continue;
+            }
+            const fi = switch (try build(b, id, user, user_style)) {
+                .unfiltered => continue,
+                .hidden => return .hidden,
+                .filter => |x| x,
+            };
+            const f = b.d.filters.items[fi];
+            // Its SourceGraphic is the chain so far; SourceAlpha that image's alpha.
+            var alpha_of_current: ?u32 = null;
+            if (current != .source_graphic) {
+                var m: [20]f32 = @splat(0);
+                m[18] = 1;
+                try prims.append(a, .{ .region = Rect.unite(region, f.region), .linear = linear, .op = .{ .color_matrix = .{ .in = current, .m = m } } });
+                alpha_of_current = @intCast(prims.items.len - 1);
+            }
+            const offset: u32 = @intCast(prims.items.len);
+            for (f.primitives) |p| try prims.append(a, try remap(a, p, current, alpha_of_current, offset));
+            region = Rect.unite(region, f.region);
+            current = .{ .result = @intCast(prims.items.len - 1) };
+        },
+        .function => |func| {
+            if (!try appendFunction(b, &prims, &region, &current, func.kind, func.args, user_style, linear)) {
+                diag.reportFallback(b.diags, .invalid_value, b.loc(user), "invalid filter function {s}()", .{@tagName(func.kind)}, "the filter property is ignored", .{});
+                return .unfiltered;
+            }
+        },
+    };
+    if (prims.items.len == 0) return .unfiltered;
+    return .{ .filter = try b.d.addFilter(.{ .region = region, .primitives = prims.items }) };
+}
+
+fn remapIn(in: F.Input, source: F.Input, alpha: ?u32, offset: u32) F.Input {
+    return switch (in) {
+        .source_graphic => source,
+        .source_alpha => if (alpha) |i| .{ .result = i } else .source_alpha,
+        .result => |i| .{ .result = i + offset },
+        .transparent => .transparent,
+    };
+}
+
+fn remap(a: std.mem.Allocator, p: F.Primitive, source: F.Input, alpha: ?u32, offset: u32) !F.Primitive {
+    var q = p;
+    switch (q.op) {
+        inline else => |*o| {
+            const T = @TypeOf(o.*);
+            if (@hasField(T, "in")) o.in = remapIn(o.in, source, alpha, offset);
+            if (@hasField(T, "in2")) o.in2 = remapIn(o.in2, source, alpha, offset);
+        },
+    }
+    if (q.op == .merge) {
+        // Merge inputs live in a slice of their own: copy before remapping.
+        const ins = q.op.merge.inputs;
+        const copy = try a.alloc(F.Input, ins.len);
+        for (ins, 0..) |in, k| copy[k] = remapIn(in, source, alpha, offset);
+        q.op.merge.inputs = copy;
+    }
+    return q;
+}
+
+fn amountArg(args: []const Token, default: f32) ?f32 {
+    if (args.len == 0) return default;
+    var it = css.values.nonWs(args);
+    const t = it.next() orelse return default;
+    if (!it.done()) return null;
+    const v: f32 = switch (t.kind) {
+        .number => @floatCast(t.number),
+        .percentage => @as(f32, @floatCast(t.number)) / 100,
+        else => return null,
+    };
+    if (v < 0 or !std.math.isFinite(v)) return null;
+    return v;
+}
+
+fn lengthArg(b: *Builder, t: Token, s: *const Style) ?f32 {
+    const l = css.values.lengthOf(t) orelse return null;
+    if (l.unit == .percent) return null;
+    return b.length(l, .other, s);
+}
+
+fn inflate(r: Rect, dx: f32, dy: f32) Rect {
+    return .{ .x = r.x - dx, .y = r.y - dy, .w = r.w + 2 * dx, .h = r.h + 2 * dy };
+}
+
+/// One CSS filter function as its equivalent primitives (Filter Effects 1 §13).
+fn appendFunction(b: *Builder, prims: *std.ArrayList(F.Primitive), region: *Rect, current: *F.Input, kind: style_mod.FilterFunction, args: []const Token, s: *const Style, linear: bool) build_mod.Error!bool {
+    const a = b.alloc();
+    const add = struct {
+        fn f(p: *std.ArrayList(F.Primitive), al: std.mem.Allocator, r: Rect, lin: bool, cur: *F.Input, op: F.Op) !void {
+            try p.append(al, .{ .region = r, .linear = lin, .op = op });
+            cur.* = .{ .result = @intCast(p.items.len - 1) };
+        }
+    }.f;
+    switch (kind) {
+        .blur => {
+            var sigma: f32 = 0;
+            var it = css.values.nonWs(args);
+            if (it.next()) |t| {
+                sigma = lengthArg(b, t, s) orelse return false;
+                if (!it.done() or sigma < 0) return false;
+            }
+            region.* = inflate(region.*, 3 * sigma, 3 * sigma);
+            try add(prims, a, region.*, linear, current, .{ .blur = .{ .in = current.*, .sx = sigma, .sy = sigma } });
+        },
+        .drop_shadow => {
+            // [<color>] <dx> <dy> [<blur>] [<color>], spaces or commas.
+            var color: ?css.Color = null;
+            var lens: [3]f32 = undefined;
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < args.len) {
+                const t = args[i];
+                if (t.kind == .whitespace) {
+                    i += 1;
+                    continue;
+                }
+                if (t.kind == .comma) return false; // space-separated only
+                if (t.kind == .number or t.kind == .dimension or t.kind == .percentage) {
+                    if (n == 3) return false;
+                    lens[n] = lengthArg(b, t, s) orelse return false;
+                    n += 1;
+                    i += 1;
+                    continue;
+                }
+                if (color != null) return false;
+                const end = if (t.kind == .function) (css.values.closeOf(args, i) orelse return false) + 1 else i + 1;
+                color = css.values.parseColor(args[i..end], s.scheme) orelse return false;
+                i = end;
+            }
+            if (n < 2) return false;
+            const sigma: f32 = if (n == 3) lens[2] else 0;
+            if (sigma < 0) return false;
+            const rgba = s.resolve(color orelse .current_color);
+            const first: u32 = @intCast(prims.items.len);
+            const shadow_region = Rect.unite(region.*, inflate(.{ .x = region.x + lens[0], .y = region.y + lens[1], .w = region.w, .h = region.h }, 3 * sigma, 3 * sigma));
+            const src = current.*;
+            region.* = shadow_region;
+            var m: [20]f32 = @splat(0);
+            m[18] = 1;
+            var cur = src;
+            try add(prims, a, region.*, linear, &cur, .{ .color_matrix = .{ .in = src, .m = m } });
+            try add(prims, a, region.*, linear, &cur, .{ .blur = .{ .in = .{ .result = first }, .sx = sigma, .sy = sigma } });
+            try add(prims, a, region.*, linear, &cur, .{ .offset = .{ .in = .{ .result = first + 1 }, .dx = lens[0], .dy = lens[1] } });
+            try add(prims, a, region.*, linear, &cur, .{ .flood = .{ .color = .{ .r = rgba.r, .g = rgba.g, .b = rgba.b, .a = rgba.a } } });
+            try add(prims, a, region.*, linear, &cur, .{ .composite = .{ .in = .{ .result = first + 3 }, .in2 = .{ .result = first + 2 }, .op = .in } });
+            const inputs = try a.alloc(F.Input, 2);
+            inputs[0] = .{ .result = first + 4 };
+            inputs[1] = src;
+            try add(prims, a, region.*, linear, current, .{ .merge = .{ .inputs = inputs } });
+        },
+        .hue_rotate => {
+            var deg: f32 = 0;
+            var it = css.values.nonWs(args);
+            if (it.next()) |t| {
+                if (!it.done()) return false;
+                deg = switch (t.kind) {
+                    // An angle needs its unit; only zero may go without.
+                    .number => if (t.number == 0) 0 else return false,
+                    .dimension => blk: {
+                        const v: f32 = @floatCast(t.number);
+                        if (std.ascii.eqlIgnoreCase(t.text, "deg")) break :blk v;
+                        if (std.ascii.eqlIgnoreCase(t.text, "rad")) break :blk std.math.radiansToDegrees(v);
+                        if (std.ascii.eqlIgnoreCase(t.text, "grad")) break :blk v * 0.9;
+                        if (std.ascii.eqlIgnoreCase(t.text, "turn")) break :blk v * 360;
+                        return false;
+                    },
+                    else => return false,
+                };
+            }
+            try add(prims, a, region.*, linear, current, .{ .color_matrix = .{ .in = current.*, .m = hueRotateMatrix(deg) } });
+        },
+        .grayscale, .sepia => {
+            const amount = @min(1, amountArg(args, 1) orelse return false);
+            const k = 1 - amount;
+            const m: [20]f32 = if (kind == .grayscale) .{
+                0.2126 + 0.7874 * k, 0.7152 - 0.7152 * k, 0.0722 - 0.0722 * k, 0, 0,
+                0.2126 - 0.2126 * k, 0.7152 + 0.2848 * k, 0.0722 - 0.0722 * k, 0, 0,
+                0.2126 - 0.2126 * k, 0.7152 - 0.7152 * k, 0.0722 + 0.9278 * k, 0, 0,
+                0,                   0,                   0,                   1, 0,
+            } else .{
+                0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k, 0, 0,
+                0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k, 0, 0,
+                0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0, 0,
+                0,                 0,                 0,                 1, 0,
+            };
+            try add(prims, a, region.*, linear, current, .{ .color_matrix = .{ .in = current.*, .m = m } });
+        },
+        .saturate => {
+            const amount = amountArg(args, 1) orelse return false;
+            try add(prims, a, region.*, linear, current, .{ .color_matrix = .{ .in = current.*, .m = saturateMatrix(amount) } });
+        },
+        .brightness, .contrast => {
+            const amount = amountArg(args, 1) orelse return false;
+            const lin: F.TransferFunc = if (kind == .brightness) .{ .linear = .{ .slope = amount, .intercept = 0 } } else .{ .linear = .{ .slope = amount, .intercept = 0.5 - 0.5 * amount } };
+            try add(prims, a, region.*, linear, current, .{ .transfer = .{ .in = current.*, .funcs = .{ lin, lin, lin, .identity } } });
+        },
+        .invert => {
+            const amount = @min(1, amountArg(args, 1) orelse return false);
+            const table = try a.alloc(f32, 2);
+            table[0] = amount;
+            table[1] = 1 - amount;
+            const tf: F.TransferFunc = .{ .table = table };
+            try add(prims, a, region.*, linear, current, .{ .transfer = .{ .in = current.*, .funcs = .{ tf, tf, tf, .identity } } });
+        },
+        .opacity => {
+            const amount = @min(1, amountArg(args, 1) orelse return false);
+            const table = try a.alloc(f32, 2);
+            table[0] = 0;
+            table[1] = amount;
+            try add(prims, a, region.*, linear, current, .{ .transfer = .{ .in = current.*, .funcs = .{ .identity, .identity, .identity, .{ .table = table } } } });
+        },
+    }
+    return true;
+}
+
+fn saturateMatrix(s: f32) [20]f32 {
+    return .{
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0, 0,
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0, 0,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0, 0,
+        0,                 0,                 0,                 1, 0,
+    };
+}
+
+fn hueRotateMatrix(deg: f32) [20]f32 {
+    const r = std.math.degreesToRadians(deg);
+    const cs = @cos(r);
+    const sn = @sin(r);
+    return .{
+        0.213 + cs * 0.787 - sn * 0.213, 0.715 - cs * 0.715 - sn * 0.715, 0.072 - cs * 0.072 + sn * 0.928, 0, 0,
+        0.213 - cs * 0.213 + sn * 0.143, 0.715 + cs * 0.285 + sn * 0.140, 0.072 - cs * 0.072 - sn * 0.283, 0, 0,
+        0.213 - cs * 0.213 - sn * 0.787, 0.715 - cs * 0.715 + sn * 0.715, 0.072 + cs * 0.928 + sn * 0.072, 0, 0,
+        0,                               0,                               0,                               1, 0,
+    };
 }
 
 fn firstPrimitive(b: *Builder, el: u32) ?u32 {

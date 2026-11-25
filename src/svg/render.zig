@@ -260,12 +260,11 @@ pub const Builder = struct {
         // Filter first (it decides whether the element is drawn at all), applied inside the
         // group: filter, then clipping, masking and opacity (Filter Effects §5).
         var filter_index: ?u32 = null;
-        if (s.filter) |fid| switch (try filters.build(b, fid, el, &s)) {
+        if (s.filter.len > 0) switch (try filters.buildList(b, s.filter, el, &s)) {
             .unfiltered => {},
             .hidden => return,
             .filter => |fi| filter_index = fi,
         };
-        if (s.filter_functions) b.reportOnce(.unsupported, b.loc(el), "filter-functions", "CSS filter functions (blur(), drop-shadow()...) are not supported yet; drawn unfiltered", .{});
         var mask_plan: ?MaskPlan = null;
         if (s.mask) |mid| switch (try b.planMask(mid, el, &s)) {
             .unmasked => {},

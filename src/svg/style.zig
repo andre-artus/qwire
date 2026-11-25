@@ -41,6 +41,47 @@ pub const Paint = union(enum) {
 
 pub const PaintOrderItem = enum(u2) { fill, stroke, markers };
 
+pub const FilterFunction = enum { blur, brightness, contrast, drop_shadow, grayscale, hue_rotate, invert, opacity, saturate, sepia };
+
+pub const FilterItem = union(enum) {
+    url: []const u8,
+    /// The arguments are resolved when the filter is built (they may use em, mm...).
+    function: struct { kind: FilterFunction, args: []const Token },
+};
+
+/// A `filter` value: url() references and filter functions. Null if invalid (an unknown
+/// function makes the whole value invalid, so the property is ignored).
+fn filterList(arena: std.mem.Allocator, t: []const Token) !?[]const FilterItem {
+    var out: std.ArrayList(FilterItem) = .empty;
+    var i: usize = 0;
+    while (i < t.len) {
+        const x = t[i];
+        switch (x.kind) {
+            .whitespace => i += 1,
+            .url => {
+                try out.append(arena, .{ .url = attrs.parseIri(x.text) orelse return null });
+                i += 1;
+            },
+            .function => {
+                const close = css.values.closeOf(t, i) orelse return null;
+                if (x.isFunction("url")) {
+                    try out.append(arena, .{ .url = urlRef(t[i .. close + 1]) orelse return null });
+                } else {
+                    var name: [16]u8 = undefined;
+                    if (x.text.len > name.len) return null;
+                    for (x.text, 0..) |ch, k| name[k] = if (ch == '-') '_' else std.ascii.toLower(ch);
+                    const kind = std.meta.stringToEnum(FilterFunction, name[0..x.text.len]) orelse return null;
+                    try out.append(arena, .{ .function = .{ .kind = kind, .args = css.parser.trimWs(t[i + 1 .. close]) } });
+                }
+                i = close + 1;
+            },
+            else => return null,
+        }
+    }
+    if (out.items.len == 0) return null;
+    return out.items;
+}
+
 pub const Baseline = enum(u8) { auto, alphabetic, ideographic, middle, central, mathematical, hanging, text_bottom, text_top };
 
 pub const BaselineShift = union(enum) { baseline, sub, super, length: Length };
@@ -100,12 +141,10 @@ pub const Style = struct {
     overflow: ?Overflow = null,
     clip_path: ?[]const u8 = null,
     mask: ?[]const u8 = null,
-    /// `filter: url(#id)`.
-    filter: ?[]const u8 = null,
+    /// The `filter` chain: url(#id) references and CSS filter functions, applied in order.
+    filter: []const FilterItem = &.{},
     /// `mask-type: alpha` (otherwise luminance).
     mask_alpha: bool = false,
-    /// CSS filter functions (blur(), drop-shadow()...): not supported yet.
-    filter_functions: bool = false,
     flood_color: css.Color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } },
     flood_opacity: f32 = 1,
     lighting_color: css.Color = .{ .rgba = .{ .r = 1, .g = 1, .b = 1 } },
@@ -125,7 +164,7 @@ pub const Style = struct {
     fn inheritFrom(parent: *const Style) Style {
         var s = parent.*;
         const initial: Style = .{};
-        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "filter_functions", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
             @field(s, f) = @field(initial, f);
         }
         return s;
@@ -444,14 +483,11 @@ pub const Styler = struct {
                 return true;
             }),
             .filter => {
-                s.filter = null;
-                s.filter_functions = false;
-                if (ident != null and std.mem.eql(u8, ident.?, "none")) return true;
-                if (urlRef(t)) |id| {
-                    s.filter = id;
-                } else {
-                    s.filter_functions = true;
+                if (ident != null and std.mem.eql(u8, ident.?, "none")) {
+                    s.filter = &.{};
+                    return true;
                 }
+                s.filter = (try filterList(self.arena, t)) orelse return false;
             },
             .stop_color => s.stop_color = css.values.parseColor(t, s.scheme) orelse return false,
             .flood_color => s.flood_color = css.values.parseColor(t, s.scheme) orelse return false,
