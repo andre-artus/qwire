@@ -25,8 +25,9 @@ pub const Input = union(enum) {
 
 pub const CompositeOp = enum(u8) { over, in, out, atop, xor, lighter, arithmetic };
 
-/// SVG blend modes other than normal map to Direct2D's; normal is a source-over composite.
-pub const BlendMode = enum(u8) { normal, multiply, screen, darken, lighten, overlay, color_dodge, color_burn, hard_light, soft_light, difference, exclusion, hue, saturation, color, luminosity };
+/// CSS blend modes: normal is a source-over composite, plus-lighter a Direct2D plus
+/// composite, the rest map to Direct2D's Blend effect.
+pub const BlendMode = enum(u8) { normal, multiply, screen, darken, lighten, overlay, color_dodge, color_burn, hard_light, soft_light, difference, exclusion, hue, saturation, color, luminosity, plus_lighter };
 
 pub const TransferFunc = union(enum) {
     identity,
@@ -114,6 +115,39 @@ pub const Graph = struct {
         errdefer win.release(e);
         try self.effects.append(self.gpa, e);
         return e;
+    }
+
+/// `src` blended onto `back` with a CSS blend mode (feBlend, mix-blend-mode).
+    pub fn blend(self: *Graph, src: *d2d.Image, back: *d2d.Image, mode: BlendMode) Error!*d2d.Image {
+        if (mode == .normal or mode == .plus_lighter) {
+            const e = try self.effect(&d2d.CLSID.Composite);
+            e.setInput(0, back);
+            e.setInput(1, src);
+            if (mode == .plus_lighter) try e.set(0, @as(u32, 9)); // D2D1_COMPOSITE_MODE_PLUS
+            return self.out(e);
+        }
+        const e = try self.effect(&d2d.CLSID.Blend);
+        e.setInput(0, back); // destination (background)
+        e.setInput(1, src); // source
+        try e.set(0, @as(u32, switch (mode) {
+            .multiply => 0,
+            .screen => 1,
+            .darken => 2,
+            .lighten => 3,
+            .color_burn => 5,
+            .color_dodge => 9,
+            .overlay => 11,
+            .soft_light => 12,
+            .hard_light => 13,
+            .difference => 18,
+            .exclusion => 19,
+            .hue => 20,
+            .saturation => 21,
+            .color => 22,
+            .luminosity => 23,
+            .normal, .plus_lighter => unreachable,
+        }));
+        return self.out(e);
     }
 
     fn out(self: *Graph, e: *d2d.Effect) Error!*d2d.Image {
@@ -275,38 +309,7 @@ pub const Graph = struct {
                     for (o.inputs, 0..) |in, k| e.setInput(@intCast(k), try ctx.get(in));
                     break :blk try self.out(e);
                 },
-                .blend => |o| blk: {
-                    const a = try ctx.get(o.in);
-                    const b = try ctx.get(o.in2);
-                    if (o.mode == .normal) {
-                        const e = try self.effect(&d2d.CLSID.Composite);
-                        e.setInput(0, b);
-                        e.setInput(1, a);
-                        break :blk try self.out(e);
-                    }
-                    const e = try self.effect(&d2d.CLSID.Blend);
-                    e.setInput(0, b); // destination (background)
-                    e.setInput(1, a); // source
-                    try e.set(0, @as(u32, switch (o.mode) {
-                        .multiply => 0,
-                        .screen => 1,
-                        .darken => 2,
-                        .lighten => 3,
-                        .color_burn => 5,
-                        .color_dodge => 9,
-                        .overlay => 11,
-                        .soft_light => 12,
-                        .hard_light => 13,
-                        .difference => 18,
-                        .exclusion => 19,
-                        .hue => 20,
-                        .saturation => 21,
-                        .color => 22,
-                        .luminosity => 23,
-                        .normal => unreachable,
-                    }));
-                    break :blk try self.out(e);
-                },
+                .blend => |o| try self.blend(try ctx.get(o.in), try ctx.get(o.in2), o.mode),
                 .color_matrix => |o| try self.colorMatrix(try ctx.get(o.in), o.m),
                 .transfer => |o| blk: {
                     var cur = try ctx.get(o.in);

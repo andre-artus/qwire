@@ -163,6 +163,10 @@ pub const Style = struct {
     // ---- not inherited
     /// This element's own `text-decoration` lines.
     text_decoration: DecorationLines = .{},
+    /// mix-blend-mode.
+    blend_mode: draw.filter.BlendMode = .normal,
+    /// `isolation: isolate`: the element is a group its children's blending stays inside.
+    isolate: bool = false,
     opacity: f32 = 1,
     display: bool = true,
     overflow: ?Overflow = null,
@@ -191,7 +195,7 @@ pub const Style = struct {
     fn inheritFrom(parent: *const Style) Style {
         var s = parent.*;
         const initial: Style = .{};
-        inline for (.{ "text_decoration", "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+        inline for (.{ "text_decoration", "blend_mode", "isolate", "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
             @field(s, f) = @field(initial, f);
         }
         return s;
@@ -540,8 +544,11 @@ pub const Styler = struct {
                 s.non_scaling_stroke = std.mem.eql(u8, v, "non-scaling-stroke");
             },
             .transform => s.transform = if (ident != null and std.mem.eql(u8, ident.?, "none")) null else cssTransform(t) orelse return false,
-            .mix_blend_mode => if (!std.mem.eql(u8, ident orelse return false, "normal")) {
-                self.reportOnce(.unsupported, loc, "mix-blend-mode", "mix-blend-mode is not supported yet; drawn with normal blending", .{});
+            .mix_blend_mode => s.blend_mode = blendMode(ident orelse return false) orelse return false,
+            .isolation => {
+                const v = ident orelse return false;
+                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "isolate")) return false;
+                s.isolate = std.mem.eql(u8, v, "isolate");
             },
             .transform_origin => s.transform_origin = transformOrigin(t) orelse return false,
             .text_decoration => s.text_decoration = decorationLines(t) orelse return false,
@@ -570,7 +577,7 @@ pub const Styler = struct {
                 } else return false;
             },
             .unicode_bidi => s.bidi_override = std.mem.eql(u8, ident orelse return false, "bidi-override") or std.mem.eql(u8, ident.?, "isolate-override"),
-            .font_stretch, .font_variant, .text_rendering, .isolation => {},
+            .font_stretch, .font_variant, .text_rendering => {},
         }
         return true;
     }
@@ -669,6 +676,8 @@ fn styleField(comptime p: Property) []const u8 {
         .image_rendering => "pixelated",
         .font_kerning => "kerning",
         .text_decoration => "text_decoration",
+        .mix_blend_mode => "blend_mode",
+        .isolation => "isolate",
         .color_interpolation_filters => "linear_filters",
         .color_interpolation => "linear_interpolation",
         .mask_type => "mask_alpha",
@@ -817,6 +826,14 @@ fn spacing(t: []const Token, font_size: f32) ?f32 {
     if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "normal")) 0 else null;
     const l = css.values.parseLength(t) orelse return null;
     return absoluteLength(l, font_size, 16);
+}
+
+/// A CSS <blend-mode> (or plus-lighter).
+fn blendMode(v: []const u8) ?draw.filter.BlendMode {
+    var buf: [16]u8 = undefined;
+    if (v.len > buf.len) return null;
+    for (v, 0..) |ch, k| buf[k] = if (ch == '-') '_' else if (ch == '_') return null else ch;
+    return std.meta.stringToEnum(draw.filter.BlendMode, buf[0..v.len]);
 }
 
 /// `text-decoration` lines: `none` or a space-separated set of underline, overline and

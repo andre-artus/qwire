@@ -311,10 +311,19 @@ fn maskParts(cmds: []const dr.Command, open: usize) [2]usize {
 
 /// Plays commands [from, to) into a new command list on an auxiliary context.
 fn recordRange(s: *State, rec: *d2d.DeviceContext, from: usize, to: usize, aux: *Aux, level: usize) Error!*d2d.CommandList {
+    return recordOver(s, rec, null, from, to, aux, level);
+}
+
+/// recordRange over an image (device space) drawn first.
+fn recordOver(s: *State, rec: *d2d.DeviceContext, under: ?*d2d.Image, from: usize, to: usize, aux: *Aux, level: usize) Error!*d2d.CommandList {
     const list = try rec.createCommandList();
     errdefer win.release(list);
     rec.setTarget(list.image());
     rec.beginDraw();
+    if (under) |img| {
+        rec.setTransform(.identity);
+        rec.drawImage(img);
+    }
     var sub = s.*;
     sub.dc = rec;
     const recorded = playRange(&sub, from, to, aux, level + 1);
@@ -325,12 +334,109 @@ fn recordRange(s: *State, rec: *d2d.DeviceContext, from: usize, to: usize, aux: 
     return list;
 }
 
+/// The `pop` for the `push` at `open`.
+fn matchingGroupPop(cmds: []const dr.Command, open: usize) usize {
+    var depth: usize = 0;
+    var i = open;
+    while (i < cmds.len) : (i += 1) switch (cmds[i]) {
+        .push => depth += 1,
+        .pop => {
+            depth -= 1;
+            if (depth == 0) return i;
+        },
+        else => {},
+    };
+    return cmds.len;
+}
+
+fn matchingBlendPop(cmds: []const dr.Command, open: usize) usize {
+    var depth: usize = 0;
+    var i = open;
+    while (i < cmds.len) : (i += 1) switch (cmds[i]) {
+        .push_blend => depth += 1,
+        .pop_blend => {
+            depth -= 1;
+            if (depth == 0) return i;
+        },
+        else => {},
+    };
+    return cmds.len;
+}
+
+/// Whether [from, to) has blended content at its own level (not inside a nested group).
+fn hasDirectBlend(cmds: []const dr.Command, from: usize, to: usize) bool {
+    var depth: usize = 0;
+    for (cmds[from..to]) |c| switch (c) {
+        .push_blend => {
+            if (depth == 0) return true;
+            depth += 1;
+        },
+        .push, .push_filter, .push_mask => depth += 1,
+        .pop, .pop_filter, .pop_mask, .pop_blend => depth -|= 1,
+        else => {},
+    };
+    return false;
+}
+
+/// A group with blended content: played in segments. Each blended element is recorded, as is
+/// everything before it (over the result so far), and the two are blended; what follows
+/// the last one is drawn over the result as usual.
+fn playBlended(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!void {
+    const dc = s.dc;
+    const cmds = s.cmds;
+    const rec = try aux.get(dc, level);
+    var lists: std.ArrayList(*d2d.CommandList) = .empty;
+    defer {
+        for (lists.items) |l| win.release(l);
+        lists.deinit(s.gpa);
+    }
+    var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = s.base };
+    defer graph.release();
+    var acc: ?*d2d.Image = null;
+    var seg = from;
+    var depth: usize = 0;
+    var i = from;
+    while (i < to) : (i += 1) switch (cmds[i]) {
+        .push_blend => |bl| {
+            if (depth > 0) {
+                depth += 1;
+                continue;
+            }
+            const close = @min(matchingBlendPop(cmds, i), to);
+            defer {
+                seg = @min(close + 1, to);
+                i = close;
+            }
+            const r = rec orelse {
+                // Nested too deep: drawn with normal blending.
+                try playRange(s, seg, i, aux, level);
+                try playRange(s, i + 1, close, aux, level);
+                continue;
+            };
+            const back = try recordOver(s, r, acc, seg, i, aux, level);
+            try lists.append(s.gpa, back);
+            const src = try recordRange(s, r, i + 1, close, aux, level);
+            try lists.append(s.gpa, src);
+            acc = try graph.blend(src.image(), back.image(), bl.mode);
+        },
+        .push, .push_filter, .push_mask => depth += 1,
+        .pop, .pop_filter, .pop_mask, .pop_blend => depth -|= 1,
+        else => {},
+    };
+    if (acc) |img| {
+        dc.setTransform(.identity);
+        dc.drawImage(img);
+    }
+    if (seg < to) try playRange(s, seg, to, aux, level);
+}
+
 fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!void {
     const d = s.d;
     const dc = s.dc;
     const cmds = s.cmds;
     s.aux = aux;
     s.level = level;
+    if (hasDirectBlend(cmds, from, to)) return playBlended(s, from, to, aux, level);
     var depth: u32 = 0;
     defer while (depth > 0) : (depth -= 1) dc.popLayer();
     var i = from;
@@ -393,6 +499,18 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 params.geometric_mask = geo;
                 params.content_bounds = geo.bounds(null) catch .infinite;
             }
+            // A group is isolated: blended content in it blends with the group's own
+            // content only, so it's played as a group of its own.
+            const close = @min(matchingGroupPop(cmds, i), to);
+            if (hasDirectBlend(cmds, i + 1, close)) {
+                dc.pushLayer(params);
+                defer dc.popLayer();
+                defer i = close;
+                try playRange(s, i + 1, close, aux, level);
+                s.aux = aux;
+                s.level = level;
+                continue;
+            }
             dc.pushLayer(params);
             depth += 1;
         },
@@ -454,6 +572,8 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             dc.drawImage(output);
         },
         .mask_content, .pop_mask => {},
+        // Reached only when the blend can't be done (nesting too deep): normal blending.
+        .push_blend, .pop_blend => {},
     };
 }
 

@@ -565,7 +565,9 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
             var buf: [32]u8 = undefined;
             const n = @min(mode_s.len, buf.len);
             for (mode_s[0..n], 0..) |ch, i| buf[i] = if (ch == '-') '_' else ch;
-            const mode = std.meta.stringToEnum(F.BlendMode, buf[0..n]) orelse .normal;
+            var mode = std.meta.stringToEnum(F.BlendMode, buf[0..n]) orelse .normal;
+            // plus-lighter is a compositing operator, not a feBlend mode.
+            if (mode == .plus_lighter) mode = .normal;
             try c.add(el, region, lin, .{ .blend = .{ .in = c.input(el, "in"), .in2 = c.input(el, "in2"), .mode = mode } });
         },
         .feColorMatrix => try c.add(el, region, lin, .{ .color_matrix = .{ .in = c.input(el, "in"), .m = colorMatrix(c, el) } }),

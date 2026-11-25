@@ -190,7 +190,8 @@ pub const Property = enum(u8) {
     /// grammar differs from the CSS property).
     pub fn isPresentationAttribute(p: Property) bool {
         return switch (p) {
-            .font, .marker, .transform, .white_space => false,
+            // CSS Compositing: mix-blend-mode and isolation have no presentation attributes.
+            .font, .marker, .transform, .white_space, .mix_blend_mode, .isolation => false,
             else => true,
         };
     }

@@ -290,8 +290,10 @@ pub const Builder = struct {
             .hidden => return,
             .mask => |mp| mask_plan = mp,
         };
-        // Nesting, outside in: group (opacity, clip), mask, filter. (On error the whole
-        // drawing is discarded, so the closing commands needn't be deferred.)
+        // Nesting, outside in: blending, group (opacity, clip), mask, filter. (On error the
+        // whole drawing is discarded, so the closing commands needn't be deferred.)
+        const blended = s.blend_mode != .normal;
+        if (blended) try b.d.add(.{ .push_blend = .{ .mode = s.blend_mode } });
         const grouped = try b.pushGroup(el, &s, m);
         if (mask_plan) |mp| try b.d.add(.{ .push_mask = .{ .mask = mp.index, .transform = m } });
         if (filter_index) |fi| try b.d.add(.{ .push_filter = .{ .filter = fi, .transform = m } });
@@ -303,6 +305,7 @@ pub const Builder = struct {
             try b.d.add(.pop_mask);
         }
         if (grouped) try b.d.add(.pop);
+        if (blended) try b.d.add(.pop_blend);
     }
 
     fn renderContent(b: *Builder, el: u32, tag: Tag, s_: *const Style, m: Matrix) Error!void {
@@ -442,7 +445,7 @@ pub const Builder = struct {
                 else => |x| return x,
             };
         }
-        if (s.opacity >= 1 and clip == null) return false;
+        if (s.opacity >= 1 and clip == null and !s.isolate) return false;
         try b.d.add(.{ .push = .{ .opacity = s.opacity, .clip = clip, .transform = m } });
         return true;
     }

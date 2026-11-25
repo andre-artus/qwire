@@ -141,6 +141,11 @@ pub const Command = union(enum) {
     push_mask: MaskGroup,
     mask_content,
     pop_mask,
+    /// Content blended with what's below it (mix-blend-mode): the backdrop is everything
+    /// drawn before it in the enclosing group (a `push`, filtered or masked content, or the
+    /// whole drawing). Balanced by `pop_blend`.
+    push_blend: BlendGroup,
+    pop_blend,
 
     pub const Fill = struct { path: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
     pub const StrokeCmd = struct { path: u32, paint: Paint, opacity: f32 = 1, stroke: u32, transform: Matrix = .identity };
@@ -155,6 +160,7 @@ pub const Command = union(enum) {
         nearest: bool = false,
         transform: Matrix = .identity,
     };
+    pub const BlendGroup = struct { mode: @import("filter.zig").BlendMode };
     pub const MaskGroup = struct {
         /// Index into `Drawing.masks`.
         mask: u32,

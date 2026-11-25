@@ -476,6 +476,27 @@ test "patterns: user-space tiles repeat, objectBoundingBox tiles follow the shap
     try expectColor(.{ 0, 255, 0, 255 }, px(p, 12, 15));
 }
 
+test "mix-blend-mode blends with the backdrop; isolation and opacity groups contain it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Yellow backdrop. Cyan multiplied onto it gives green, except inside an isolated
+    // group (no backdrop there: cyan stays cyan) and where the backdrop is transparent.
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>
+        \\<rect width='30' height='20' fill='yellow'/>
+        \\<g><rect width='10' height='20' fill='cyan' style='mix-blend-mode: multiply'/></g>
+        \\<g style='isolation: isolate'><rect x='10' width='10' height='20' fill='cyan' style='mix-blend-mode: multiply'/></g>
+        \\<rect x='20' width='20' height='20' fill='cyan' style='mix-blend-mode: multiply' mix-blend-mode='normal'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 5, 10));
+    try expectColor(.{ 0, 255, 255, 255 }, px(p, 15, 10));
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 25, 10));
+    try expectColor(.{ 0, 255, 255, 255 }, px(p, 35, 10));
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "masks: luminance, alpha, region, and under rotation plus scale" {
     var f = try Fixture.init();
     defer f.deinit();
