@@ -1,0 +1,320 @@
+//! Plays a `Drawing` onto an ID2D1DeviceContext.
+
+const std = @import("std");
+const win = @import("win");
+const d2d = win.d2d;
+const dr = @import("drawing.zig");
+const g = @import("geometry.zig");
+
+pub const Error = d2d.Error || error{OutOfMemory};
+
+/// Device-independent resources (geometries, stroke styles) for one factory. Kept in the
+/// Drawing so later draws reuse them; dropped if the drawing is drawn with another factory.
+pub const Cache = struct {
+    factory: ?*d2d.Factory1 = null,
+    paths: []?*d2d.Geometry = &.{},
+    strokes: []?*d2d.StrokeStyle = &.{},
+    clips: []?*d2d.Geometry = &.{},
+
+    pub fn deinit(self: *Cache, gpa: std.mem.Allocator) void {
+        for (self.paths) |x| if (x) |p| win.release(p);
+        for (self.strokes) |x| if (x) |p| win.release(p);
+        for (self.clips) |x| if (x) |p| win.release(p);
+        gpa.free(self.paths);
+        gpa.free(self.strokes);
+        gpa.free(self.clips);
+        if (self.factory) |f| win.release(f);
+        self.* = .{};
+    }
+
+    fn prepare(self: *Cache, gpa: std.mem.Allocator, factory: *d2d.Factory1, d: *const dr.Drawing) !void {
+        if (self.factory != factory or self.paths.len != d.paths.items.len or
+            self.strokes.len != d.strokes.items.len or self.clips.len != d.clips.items.len)
+        {
+            self.deinit(gpa);
+            self.factory = win.addRef(factory);
+            self.paths = try gpa.alloc(?*d2d.Geometry, d.paths.items.len);
+            @memset(self.paths, null);
+            self.strokes = try gpa.alloc(?*d2d.StrokeStyle, d.strokes.items.len);
+            @memset(self.strokes, null);
+            self.clips = try gpa.alloc(?*d2d.Geometry, d.clips.items.len);
+            @memset(self.clips, null);
+        }
+    }
+};
+
+pub fn toD2D(m: g.Matrix) d2d.Matrix3x2F {
+    return .{ .m11 = m.a, .m12 = m.b, .m21 = m.c, .m22 = m.d, .dx = m.e, .dy = m.f };
+}
+
+fn pt(p: g.Point) d2d.Point2F {
+    return .{ .x = p.x, .y = p.y };
+}
+
+fn color(c: dr.Color) d2d.ColorF {
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+}
+
+/// A Direct2D path geometry from path data.
+pub fn createGeometry(factory: *d2d.Factory1, p: g.Path) Error!*d2d.Geometry {
+    const geo = try factory.createPathGeometry();
+    errdefer win.release(geo);
+    const sink = try geo.open();
+    defer win.release(sink);
+    sink.setFillMode(if (p.rule == .evenodd) d2d.FILL_MODE_ALTERNATE else d2d.FILL_MODE_WINDING);
+    var pi: usize = 0;
+    var in_figure = false;
+    for (p.verbs) |v| switch (v) {
+        .move => {
+            if (in_figure) sink.endFigure(false);
+            sink.beginFigure(pt(p.points[pi]), true);
+            in_figure = true;
+            pi += 1;
+        },
+        .line => {
+            sink.addLine(pt(p.points[pi]));
+            pi += 1;
+        },
+        .quad => {
+            sink.addQuadraticBezier(.{ .p1 = pt(p.points[pi]), .p2 = pt(p.points[pi + 1]) });
+            pi += 2;
+        },
+        .cubic => {
+            sink.addBezier(.{ .p1 = pt(p.points[pi]), .p2 = pt(p.points[pi + 1]), .p3 = pt(p.points[pi + 2]) });
+            pi += 3;
+        },
+        .close => {
+            if (in_figure) sink.endFigure(true);
+            in_figure = false;
+        },
+    };
+    if (in_figure) sink.endFigure(false);
+    try sink.close();
+    return geo.geometry();
+}
+
+const State = struct {
+    d: *dr.Drawing,
+    dc: *d2d.DeviceContext,
+    factory: *d2d.Factory1,
+    base: g.Matrix,
+    gpa: std.mem.Allocator,
+
+    fn path(s: *State, i: u32) Error!*d2d.Geometry {
+        if (s.d.cache.paths[i]) |x| return x;
+        const geo = try createGeometry(s.factory, s.d.paths.items[i]);
+        s.d.cache.paths[i] = geo;
+        return geo;
+    }
+
+    fn strokeStyle(s: *State, i: u32) Error!*d2d.StrokeStyle {
+        if (s.d.cache.strokes[i]) |x| return x;
+        const st = s.d.strokes.items[i];
+        const cap: u32 = switch (st.cap) {
+            .butt => d2d.CAP_STYLE_FLAT,
+            .round => d2d.CAP_STYLE_ROUND,
+            .square => d2d.CAP_STYLE_SQUARE,
+        };
+        var props: d2d.StrokeStyleProperties1 = .{
+            .start_cap = cap,
+            .end_cap = cap,
+            .dash_cap = cap,
+            .line_join = switch (st.join) {
+                .miter => d2d.LINE_JOIN_MITER_OR_BEVEL, // SVG's miter falls back to bevel past the limit
+                .round => d2d.LINE_JOIN_ROUND,
+                .bevel => d2d.LINE_JOIN_BEVEL,
+            },
+            .miter_limit = st.miter_limit,
+        };
+        // Direct2D dash lengths are in multiples of the stroke width.
+        var dashes: [64]f32 = undefined;
+        const n = @min(st.dashes.len, dashes.len);
+        if (n > 0 and st.width > 0) {
+            for (st.dashes[0..n], 0..) |len, k| dashes[k] = len / st.width;
+            props.dash_style = d2d.DASH_STYLE_CUSTOM;
+            props.dash_offset = st.dash_offset / st.width;
+        }
+        const style = try s.factory.createStrokeStyle(props, if (props.dash_style == d2d.DASH_STYLE_CUSTOM) dashes[0..n] else &.{});
+        s.d.cache.strokes[i] = style;
+        return style;
+    }
+
+    fn clip(s: *State, i: u32) Error!*d2d.Geometry {
+        if (s.d.cache.clips[i]) |x| return x;
+        const c = s.d.clips.items[i];
+        var acc: ?*d2d.Geometry = null;
+        errdefer if (acc) |a| win.release(a);
+        for (c.items) |item| {
+            const geo = try s.factory.createTransformedGeometry(try s.path(item.path), toD2D(item.transform));
+            if (acc) |a| {
+                defer win.release(a);
+                defer win.release(geo);
+                acc = try combine(s.factory, a, geo, d2d.COMBINE_MODE_UNION);
+            } else acc = geo;
+        }
+        if (acc == null) acc = try emptyGeometry(s.factory); // no items: clips everything
+        if (c.parent) |parent| {
+            const pg = try s.clip(parent);
+            const a = acc.?;
+            defer win.release(a);
+            acc = try combine(s.factory, a, pg, d2d.COMBINE_MODE_INTERSECT);
+        }
+        s.d.cache.clips[i] = acc.?;
+        return acc.?;
+    }
+
+    fn brush(s: *State, paint: dr.Paint, opacity: f32, extra: g.Matrix) Error!*d2d.Brush {
+        switch (paint) {
+            .solid => |c| return s.dc.createSolidBrush(color(c), opacity),
+            .gradient => |gi| {
+                const gr = s.d.gradients.items[gi];
+                var stops: [256]d2d.GradientStop = undefined;
+                const n = @min(gr.stops.len, stops.len);
+                for (gr.stops[0..n], 0..) |st, k| stops[k] = .{ .position = st.offset, .color = color(st.color) };
+                const coll = try s.dc.createGradientStops(stops[0..n], switch (gr.spread) {
+                    .pad => d2d.EXTEND_MODE_CLAMP,
+                    .reflect => d2d.EXTEND_MODE_MIRROR,
+                    .repeat => d2d.EXTEND_MODE_WRAP,
+                });
+                defer win.release(coll);
+                const bp: d2d.BrushProperties = .{ .opacity = opacity, .transform = toD2D(gr.transform.then(extra)) };
+                return switch (gr.kind) {
+                    .linear => s.dc.createLinearGradientBrush(.{ .start = pt(gr.p1), .end = pt(gr.p2) }, bp, coll),
+                    .radial => s.dc.createRadialGradientBrush(.{
+                        .center = pt(gr.p1),
+                        .origin_offset = pt(gr.p2.sub(gr.p1)),
+                        .radius_x = gr.r,
+                        .radius_y = gr.r,
+                    }, bp, coll),
+                };
+            },
+        }
+    }
+
+    fn setTransform(s: *State, m: g.Matrix) void {
+        s.dc.setTransform(toD2D(m.then(s.base)));
+    }
+};
+
+/// A closed path geometry with no figures. (Direct2D fails EndDraw, or crashes in
+/// CombineWithGeometry, on a path geometry that was never opened and closed.)
+fn emptyGeometry(factory: *d2d.Factory1) Error!*d2d.Geometry {
+    const geo = try factory.createPathGeometry();
+    errdefer win.release(geo);
+    const sink = try geo.open();
+    defer win.release(sink);
+    try sink.close();
+    return geo.geometry();
+}
+
+fn combine(factory: *d2d.Factory1, a: *d2d.Geometry, b: *d2d.Geometry, mode: u32) Error!*d2d.Geometry {
+    const out = try factory.createPathGeometry();
+    errdefer win.release(out);
+    const sink = try out.open();
+    defer win.release(sink);
+    try a.combine(b, mode, sink);
+    try sink.close();
+    return out.geometry();
+}
+
+pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!void {
+    const factory = dc.factory();
+    defer win.release(factory);
+    const gpa = d.arena.child_allocator;
+    try d.cache.prepare(gpa, factory, d);
+
+    const saved_transform = dc.getTransform();
+    const saved_text_aa = dc.textAntialiasMode();
+    defer {
+        dc.setTransform(saved_transform);
+        dc.setTextAntialiasMode(saved_text_aa);
+    }
+    // ClearType is wrong for transformed or composited text.
+    dc.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa };
+    var depth: u32 = 0;
+    defer while (depth > 0) : (depth -= 1) dc.popLayer();
+
+    for (d.commands.items) |cmd| switch (cmd) {
+        .fill => |f| {
+            const geo = try s.path(f.path);
+            const b = try s.brush(f.paint, f.opacity, .identity);
+            defer win.release(b);
+            s.setTransform(f.transform);
+            dc.fillGeometry(geo, b);
+        },
+        .stroke => |st| {
+            const stroke = d.strokes.items[st.stroke];
+            const style = try s.strokeStyle(st.stroke);
+            if (stroke.non_scaling) {
+                // Stroke in the drawing's coordinates: transform the geometry, not the pen.
+                const geo = try factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
+                defer win.release(geo);
+                const b = try s.brush(st.paint, st.opacity, st.transform);
+                defer win.release(b);
+                s.setTransform(.identity);
+                dc.drawGeometry(geo, b, stroke.width, style);
+            } else {
+                const geo = try s.path(st.path);
+                const b = try s.brush(st.paint, st.opacity, .identity);
+                defer win.release(b);
+                s.setTransform(st.transform);
+                dc.drawGeometry(geo, b, stroke.width, style);
+            }
+        },
+        .glyphs => |gl| {
+            const run = d.runs.items[gl.run];
+            const b = try s.brush(gl.paint, gl.opacity, .identity);
+            defer win.release(b);
+            s.setTransform(gl.transform);
+            dc.drawGlyphRun(pt(run.origin), &.{
+                .font_face = d.faces.items[run.face],
+                .font_em_size = run.em_size,
+                .glyph_count = @intCast(run.glyphs.len),
+                .glyph_indices = run.glyphs.ptr,
+                .glyph_advances = run.advances.ptr,
+                .glyph_offsets = if (run.offsets.len == 0) null else run.offsets.ptr,
+            }, b);
+        },
+        .image => |im| {
+            const img = d.images.items[im.image];
+            if (img.width == 0 or img.height == 0) continue;
+            const bmp = try dc.createBitmapFrom(.{ .width = img.width, .height = img.height }, img.pixels, img.width * 4);
+            defer win.release(bmp);
+            s.setTransform(im.transform);
+            dc.drawBitmap(bmp, .{ .left = im.dest.x, .top = im.dest.y, .right = im.dest.right(), .bottom = im.dest.bottom() }, im.opacity, im.nearest);
+        },
+        .push => |grp| {
+            s.setTransform(grp.transform);
+            dc.pushLayer(.{
+                .geometric_mask = if (grp.clip) |c| try s.clip(c) else null,
+                .opacity = grp.opacity,
+            });
+            depth += 1;
+        },
+        .pop => if (depth > 0) {
+            dc.popLayer();
+            depth -= 1;
+        },
+    };
+}
+
+pub fn record(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!*d2d.CommandList {
+    const list = try dc.createCommandList();
+    errdefer win.release(list);
+    const old = dc.target();
+    defer {
+        dc.setTarget(old);
+        if (old) |o| win.release(o);
+    }
+    dc.setTarget(list.image());
+    dc.beginDraw();
+    play(d, dc, transform) catch |e| {
+        dc.endDraw() catch {};
+        return e;
+    };
+    try dc.endDraw();
+    try list.close();
+    return list;
+}

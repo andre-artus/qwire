@@ -1,0 +1,1137 @@
+//! The build stage: styled tree → `Drawing`. Units and percentages resolved, viewBox and
+//! preserveAspectRatio applied, `use` instantiated, shapes turned into path data, paint
+//! servers resolved, markers placed, clip paths built, text laid out (text.zig).
+
+const std = @import("std");
+const win = @import("win");
+const css = @import("css");
+const diag = @import("diag");
+const draw = @import("draw");
+const font = @import("font");
+const names = @import("names.zig");
+const attrs = @import("attrs.zig");
+const document = @import("document.zig");
+const style_mod = @import("style.zig");
+const text = @import("text.zig");
+const Document = document.Document;
+const Style = style_mod.Style;
+const Tag = names.Tag;
+const Matrix = draw.Matrix;
+const Point = draw.Point;
+const Rect = draw.Rect;
+const Length = css.Length;
+
+pub const Options = struct {
+    theme: style_mod.Theme = .{},
+    /// The viewport in CSS px; null uses the document's intrinsic size.
+    viewport: ?[2]f32 = null,
+    diagnostics: ?*diag.Diagnostics = null,
+    /// Checked between elements; set it from another thread to stop building.
+    cancel: ?*const std.atomic.Value(bool) = null,
+    /// Loads external files (`<image href="photo.png">`). Without one, only data URIs work:
+    /// the library never touches the file system or network itself.
+    resolver: ?Resolver = null,
+};
+
+pub const Resolver = struct {
+    context: ?*anyopaque = null,
+    /// The bytes `href` refers to (allocated with `gpa`; the caller frees them), or null.
+    read: *const fn (context: ?*anyopaque, href: []const u8, gpa: std.mem.Allocator) ?[]u8,
+};
+
+pub const Error = error{ OutOfMemory, Canceled, LimitExceeded } || font.Fonts.Error;
+
+pub fn build(doc: *const Document, gpa: std.mem.Allocator, fonts: *font.Fonts, wic: ?*win.wic.Factory, options: Options) Error!draw.Drawing {
+    const size = options.viewport orelse intrinsicSize(doc);
+    var d: draw.Drawing = .init(gpa);
+    errdefer d.deinit();
+    d.width = size[0];
+    d.height = size[1];
+
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var styler = try style_mod.Styler.init(doc, gpa, scratch.allocator(), options.theme, size, options.diagnostics);
+    defer styler.deinit();
+
+    var b: Builder = .{
+        .doc = doc,
+        .gpa = gpa,
+        .styler = &styler,
+        .fonts = fonts,
+        .d = &d,
+        .scratch = scratch.allocator(),
+        .diags = options.diagnostics,
+        .cancel = options.cancel,
+        .viewport = size,
+        .initial_viewport = size,
+        .wic = wic,
+        .resolver = options.resolver,
+    };
+    defer b.pb.deinit(gpa);
+    const initial = styler.initial();
+    try b.renderRoot(doc.root, &initial);
+    return d;
+}
+
+/// CSS px from width/height, else the viewBox, else 300 × 150 (SVG 2 §8.2, CSS 2 §10.3.2).
+pub fn intrinsicSize(doc: *const Document) [2]f32 {
+    const root = doc.root;
+    const w = absoluteAttr(doc, root, "width");
+    const h = absoluteAttr(doc, root, "height");
+    const vb = if (doc.attr(root, "viewBox")) |v| attrs.parseViewBox(v) else null;
+    if (w != null and h != null) return .{ w.?, h.? };
+    if (vb) |box| if (box.w > 0 and box.h > 0) {
+        if (w) |ww| return .{ ww, ww * box.h / box.w };
+        if (h) |hh| return .{ hh * box.w / box.h, hh };
+        return .{ box.w, box.h };
+    };
+    return .{ w orelse 300, h orelse 150 };
+}
+
+fn absoluteAttr(doc: *const Document, el: u32, name: []const u8) ?f32 {
+    const v = doc.attr(el, name) orelse return null;
+    const l = attrs.parseLength(v) orelse return null;
+    const px = style_mod.absoluteLength(l, 16, 16) orelse return null;
+    return if (px > 0) px else null;
+}
+
+pub const Builder = struct {
+    doc: *const Document,
+    /// For the scratch path builder (paths are copied into the drawing's arena).
+    gpa: std.mem.Allocator,
+    styler: *style_mod.Styler,
+    fonts: *font.Fonts,
+    d: *draw.Drawing,
+    scratch: std.mem.Allocator,
+    diags: ?*diag.Diagnostics,
+    cancel: ?*const std.atomic.Value(bool),
+    /// The nearest viewport's size, for percentages.
+    viewport: [2]f32,
+    initial_viewport: [2]f32,
+    pb: draw.PathBuilder = .{},
+    wic: ?*win.wic.Factory = null,
+    resolver: ?Resolver = null,
+    /// Elements being instantiated (use, markers, clip paths, gradients): cycle detection.
+    active: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    use_instances: u32 = 0,
+    reported: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn alloc(b: *Builder) std.mem.Allocator {
+        return b.d.allocator();
+    }
+
+    fn loc(b: *const Builder, el: u32) diag.Location {
+        return b.doc.location(el);
+    }
+
+    fn reportOnce(b: *Builder, kind: diag.Kind, l: diag.Location, key: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (b.reported.contains(key)) return;
+        b.reported.put(b.scratch, b.scratch.dupe(u8, key) catch return, {}) catch return;
+        diag.report(b.diags, kind, l, fmt, args);
+    }
+
+    pub fn reportOnceText(b: *Builder, el: u32, key: []const u8, comptime msg: []const u8) void {
+        b.reportOnce(.unsupported, b.loc(el), key, msg, .{});
+    }
+
+    // ------------------------------------------------------------ lengths
+
+    pub const Axis = enum { x, y, other };
+
+    pub fn length(b: *const Builder, l: Length, axis: Axis, s: *const Style) f32 {
+        if (style_mod.absoluteLength(l, s.font_size, 16)) |v| return v;
+        const vw = b.viewport[0];
+        const vh = b.viewport[1];
+        return switch (l.unit) {
+            .percent => l.value / 100 * switch (axis) {
+                .x => vw,
+                .y => vh,
+                .other => @sqrt((vw * vw + vh * vh) / 2),
+            },
+            .vw => l.value / 100 * b.initial_viewport[0],
+            .vh => l.value / 100 * b.initial_viewport[1],
+            .vmin => l.value / 100 * @min(b.initial_viewport[0], b.initial_viewport[1]),
+            .vmax => l.value / 100 * @max(b.initial_viewport[0], b.initial_viewport[1]),
+            else => l.value,
+        };
+    }
+
+    /// A length attribute, or `default` if absent or invalid (invalid is reported).
+    pub fn lengthAttr(b: *Builder, el: u32, name: []const u8, axis: Axis, s: *const Style, default: f32) f32 {
+        const v = b.doc.attr(el, name) orelse return default;
+        const l = attrs.parseLength(v) orelse {
+            diag.report(b.diags, .invalid_value, b.loc(el), "invalid {s}=\"{s}\" on <{s}>; ignored", .{ name, v, b.doc.localName(el) });
+            return default;
+        };
+        return b.length(l, axis, s);
+    }
+
+    fn transformAttr(b: *Builder, el: u32, s: *const Style) Matrix {
+        const m = b.rawTransform(el, s);
+        const o = s.transform_origin orelse return m;
+        if (m.isIdentity()) return m;
+        // transform-box: view-box (the default for SVG elements): percentages of the viewport.
+        const ox = b.length(o[0], .x, s);
+        const oy = b.length(o[1], .y, s);
+        return Matrix.translate(ox, oy).pre(m).pre(Matrix.translate(-ox, -oy));
+    }
+
+    fn rawTransform(b: *Builder, el: u32, s: *const Style) Matrix {
+        if (s.transform) |t| return t; // the CSS property overrides the attribute
+        const name = switch (b.doc.tag(el)) {
+            .linearGradient, .radialGradient => "gradientTransform",
+            .pattern => "patternTransform",
+            else => "transform",
+        };
+        const v = b.doc.attr(el, name) orelse return .identity;
+        const m = attrs.parseTransform(v) orelse {
+            diag.report(b.diags, .invalid_value, b.loc(el), "invalid {s}=\"{s}\"; ignored", .{ name, v });
+            return .identity;
+        };
+        if (!m.isFinite()) return .identity;
+        return m;
+    }
+
+    // ------------------------------------------------------------ the walk
+
+    fn checkCancel(b: *Builder) Error!void {
+        if (b.cancel) |c| if (c.load(.monotonic)) return error.Canceled;
+    }
+
+    fn renderRoot(b: *Builder, root: u32, initial: *const Style) Error!void {
+        if (!b.passesConditions(root)) return;
+        const s = try b.styler.compute(root, initial);
+        if (!s.display) return;
+        const size = b.viewport;
+        var m: Matrix = .identity;
+        if (b.doc.attr(root, "viewBox")) |v| {
+            if (attrs.parseViewBox(v)) |vb| {
+                if (vb.w == 0 or vb.h == 0) return; // rendering disabled
+                const ar = b.aspectRatio(root);
+                m = attrs.viewBoxTransform(vb, ar, size[0], size[1]);
+                b.viewport = .{ vb.w, vb.h };
+            } else diag.report(b.diags, .invalid_value, b.loc(root), "invalid viewBox=\"{s}\"; ignored", .{v});
+        }
+        // SVG 2: the root's transform applies in the parent's space, outside the viewBox.
+        m = b.transformAttr(root, &s).pre(m);
+        const grouped = try b.pushGroup(root, &s, m);
+        try b.renderChildren(root, &s, m);
+        if (grouped) try b.d.add(.pop);
+    }
+
+    fn aspectRatio(b: *Builder, el: u32) attrs.AspectRatio {
+        const v = b.doc.attr(el, "preserveAspectRatio") orelse return .{};
+        return attrs.parseAspectRatio(v) orelse {
+            diag.report(b.diags, .invalid_value, b.loc(el), "invalid preserveAspectRatio=\"{s}\"; using xMidYMid meet", .{v});
+            return .{};
+        };
+    }
+
+    pub fn renderChildren(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
+        var it = b.doc.children(el);
+        while (it.next()) |c| try b.renderElement(c, s, m);
+    }
+
+    pub fn renderElement(b: *Builder, el: u32, parent: *const Style, ctm: Matrix) Error!void {
+        try b.checkCancel();
+        const tag = b.doc.tag(el);
+        switch (tag) {
+            .text_node => return,
+            .unknown => {
+                const name = b.doc.localName(el);
+                b.reportOnce(.unsupported, b.loc(el), name, "element <{s}> is not supported; not rendered", .{name});
+                return;
+            },
+            .foreignObject => {
+                b.reportOnce(.unsupported, b.loc(el), "foreignObject", "<foreignObject> is not supported; not rendered", .{});
+                return;
+            },
+            .tspan, .textPath => return, // only inside <text>
+            .filter, .feBlend, .feColorMatrix, .feComponentTransfer, .feComposite, .feConvolveMatrix, .feDiffuseLighting, .feDisplacementMap, .feDropShadow, .feFlood, .feGaussianBlur, .feImage, .feMerge, .feMorphology, .feOffset, .feSpecularLighting, .feTile, .feTurbulence => return,
+            else => if (tag.isNeverRendered()) return,
+        }
+        if (!b.passesConditions(el)) return;
+        const s = try b.styler.compute(el, parent);
+        if (!s.display) return;
+        const m = ctm.pre(b.transformAttr(el, &s));
+        if (!m.isFinite()) return;
+
+        if (s.filter) b.reportOnce(.unsupported, b.loc(el), "filter", "filters are not supported yet; drawn unfiltered", .{});
+        const grouped = try b.pushGroup(el, &s, m);
+        defer if (grouped) b.d.add(.pop) catch {};
+
+        switch (tag) {
+            .svg => try b.renderViewport(el, &s, m, null, null),
+            .g, .a => try b.renderChildren(el, &s, m),
+            .@"switch" => {
+                var it = b.doc.children(el);
+                while (it.next()) |c| {
+                    const ct = b.doc.tag(c);
+                    if (ct == .text_node or ct == .unknown or ct.isNeverRendered()) continue;
+                    if (b.passesConditions(c)) {
+                        try b.renderElement(c, &s, m);
+                        break;
+                    }
+                }
+            },
+            .use => try b.renderUse(el, &s, m),
+            .path, .rect, .circle, .ellipse, .line, .polyline, .polygon => try b.renderShape(el, &s, m),
+            .text => try text.render(b, el, &s, m),
+            .image => try b.renderImage(el, &s, m),
+            else => {},
+        }
+    }
+
+    /// systemLanguage / requiredExtensions (SVG 2 §5.8.4). requiredFeatures is ignored (always true in SVG 2).
+    fn passesConditions(b: *Builder, el: u32) bool {
+        if (b.doc.attr(el, "requiredExtensions")) |v| if (attrs.trim(v).len > 0) return false;
+        if (b.doc.attr(el, "systemLanguage")) |v| {
+            var it = std.mem.tokenizeAny(u8, v, ", \t\n\r");
+            while (it.next()) |lang| {
+                if (std.ascii.eqlIgnoreCase(lang, "en") or std.ascii.startsWithIgnoreCase(lang, "en-")) return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /// Pushes a layer for opacity and clip-path when the element needs one.
+    fn pushGroup(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!bool {
+        var clip: ?u32 = null;
+        if (s.clip_path) |id| {
+            clip = b.buildClip(id, el, s) catch |e| switch (e) {
+                error.InvalidReference => null,
+                else => |x| return x,
+            };
+        }
+        if (s.mask != null) b.reportOnce(.unsupported, b.loc(el), "mask", "masks are not supported yet; drawn unmasked", .{});
+        if (s.opacity >= 1 and clip == null) return false;
+        try b.d.add(.{ .push = .{ .opacity = s.opacity, .clip = clip, .transform = m } });
+        return true;
+    }
+
+    // ------------------------------------------------------------ viewports and use
+
+    fn renderViewport(b: *Builder, el: u32, s: *const Style, m: Matrix, w_override: ?f32, h_override: ?f32) Error!void {
+        const x = if (b.doc.tag(el) == .symbol) 0 else b.lengthAttr(el, "x", .x, s, 0);
+        const y = if (b.doc.tag(el) == .symbol) 0 else b.lengthAttr(el, "y", .y, s, 0);
+        const w = w_override orelse b.lengthAttr(el, "width", .x, s, b.viewport[0]);
+        const h = h_override orelse b.lengthAttr(el, "height", .y, s, b.viewport[1]);
+        if (!(w > 0) or !(h > 0)) return;
+        var inner = m.pre(Matrix.translate(x, y));
+        var vp: [2]f32 = .{ w, h };
+        if (b.doc.attr(el, "viewBox")) |v| {
+            if (attrs.parseViewBox(v)) |vb| {
+                if (vb.w == 0 or vb.h == 0) return;
+                inner = inner.pre(attrs.viewBoxTransform(vb, b.aspectRatio(el), w, h));
+                vp = .{ vb.w, vb.h };
+            } else diag.report(b.diags, .invalid_value, b.loc(el), "invalid viewBox=\"{s}\"; ignored", .{v});
+        }
+        // Nested viewports clip unless overflow is visible (UA stylesheet: overflow hidden).
+        const clip_it = (s.overflow orelse .hidden) == .hidden;
+        if (clip_it) {
+            const clip = try b.rectClip(.{ .x = x, .y = y, .w = w, .h = h });
+            try b.d.add(.{ .push = .{ .clip = clip, .transform = m } });
+        }
+        const saved = b.viewport;
+        b.viewport = vp;
+        defer b.viewport = saved;
+        try b.renderChildren(el, s, inner);
+        if (clip_it) try b.d.add(.pop);
+    }
+
+    fn rectClip(b: *Builder, r: Rect) Error!u32 {
+        const a = b.alloc();
+        const g = b.gpa;
+        b.pb.reset();
+        try b.pb.moveTo(g, .{ .x = r.x, .y = r.y });
+        try b.pb.lineTo(g, .{ .x = r.right(), .y = r.y });
+        try b.pb.lineTo(g, .{ .x = r.right(), .y = r.bottom() });
+        try b.pb.lineTo(g, .{ .x = r.x, .y = r.bottom() });
+        try b.pb.close(g);
+        const p = try b.d.addPath(try b.pb.finish(a, .nonzero));
+        const items = try a.alloc(draw.ClipItem, 1);
+        items[0] = .{ .path = p };
+        return b.d.addClip(.{ .items = items });
+    }
+
+    fn enter(b: *Builder, el: u32) Error!bool {
+        const gop = try b.active.getOrPut(b.scratch, el);
+        if (gop.found_existing) {
+            diag.reportFallback(b.diags, .reference, b.loc(el), "reference cycle through <{s}>", .{b.doc.localName(el)}, "not rendered", .{});
+            return false;
+        }
+        return true;
+    }
+    fn leave(b: *Builder, el: u32) void {
+        _ = b.active.remove(el);
+    }
+
+    fn renderUse(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
+        const target = b.doc.href(el) orelse {
+            const v = b.doc.attr(el, "href") orelse "";
+            diag.reportFallback(b.diags, .reference, b.loc(el), "<use> refers to '{s}', which doesn't exist", .{v}, "not rendered", .{});
+            return;
+        };
+        b.use_instances += 1;
+        if (b.use_instances > b.doc.limits.max_use_instances) {
+            if (b.use_instances == b.doc.limits.max_use_instances + 1)
+                diag.report(b.diags, .limit, b.loc(el), "more than {d} <use> instances; the rest are skipped", .{b.doc.limits.max_use_instances});
+            return;
+        }
+        // A cycle reaches this same <use> again (directly or through its target's subtree).
+        if (!try b.enter(el)) return;
+        defer b.leave(el);
+        const x = b.lengthAttr(el, "x", .x, s, 0);
+        const y = b.lengthAttr(el, "y", .y, s, 0);
+        const m2 = m.pre(Matrix.translate(x, y));
+        const w: ?f32 = if (b.doc.attr(el, "width") != null) b.lengthAttr(el, "width", .x, s, 0) else null;
+        const h: ?f32 = if (b.doc.attr(el, "height") != null) b.lengthAttr(el, "height", .y, s, 0) else null;
+        switch (b.doc.tag(target)) {
+            .symbol => {
+                const ts = try b.styler.compute(target, s);
+                if (!ts.display) return;
+                const tm = m2.pre(b.transformAttr(target, &ts));
+                const grouped = try b.pushGroup(target, &ts, tm);
+                defer if (grouped) b.d.add(.pop) catch {};
+                try b.renderViewport(target, &ts, tm, w orelse b.viewport[0], h orelse b.viewport[1]);
+            },
+            .svg => {
+                const ts = try b.styler.compute(target, s);
+                if (!ts.display) return;
+                const tm = m2.pre(b.transformAttr(target, &ts));
+                const grouped = try b.pushGroup(target, &ts, tm);
+                defer if (grouped) b.d.add(.pop) catch {};
+                try b.renderViewport(target, &ts, tm, w, h);
+            },
+            else => try b.renderElement(target, s, m2),
+        }
+    }
+
+    // ------------------------------------------------------------ images
+
+    fn renderImage(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
+        const href = attrs.trim(b.doc.attr(el, "href") orelse return);
+        if (href.len == 0) return;
+        const wic = b.wic orelse {
+            b.reportOnce(.host, b.loc(el), "no-wic", "images can't be decoded: WIC is unavailable (COM not initialised?); not rendered", .{});
+            return;
+        };
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| b.gpa.free(o);
+        var bytes: []const u8 = undefined;
+        if (std.ascii.startsWithIgnoreCase(href, "data:")) {
+            const comma = std.mem.indexOfScalar(u8, href, ',') orelse {
+                diag.report(b.diags, .invalid_value, b.loc(el), "malformed data URI in <image>; not rendered", .{});
+                return;
+            };
+            const meta = href[5..comma];
+            if (std.ascii.findIgnoreCase(meta, "svg") != null) {
+                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
+                return;
+            }
+            const payload = href[comma + 1 ..];
+            if (std.ascii.endsWithIgnoreCase(meta, ";base64")) {
+                // Base64 with any whitespace removed.
+                const clean = try b.scratch.alloc(u8, payload.len);
+                var n: usize = 0;
+                for (payload) |c| if (!attrs.isWs(c)) {
+                    clean[n] = c;
+                    n += 1;
+                };
+                const dec = std.base64.standard.Decoder;
+                const trimmed = std.mem.trimEnd(u8, clean[0..n], "=");
+                const out = try b.scratch.alloc(u8, dec.calcSizeUpperBound(trimmed.len) catch trimmed.len);
+                const len = std.base64.standard_no_pad.Decoder.calcSizeForSlice(trimmed) catch {
+                    diag.report(b.diags, .invalid_value, b.loc(el), "invalid base64 in <image> data URI; not rendered", .{});
+                    return;
+                };
+                std.base64.standard_no_pad.Decoder.decode(out[0..len], trimmed) catch {
+                    diag.report(b.diags, .invalid_value, b.loc(el), "invalid base64 in <image> data URI; not rendered", .{});
+                    return;
+                };
+                bytes = out[0..len];
+            } else bytes = payload;
+        } else {
+            const r = b.resolver orelse {
+                diag.reportFallback(b.diags, .host, b.loc(el), "external image '{s}'", .{href}, "not loaded (the host gave no resolver)", .{});
+                return;
+            };
+            owned = r.read(r.context, href, b.gpa) orelse {
+                diag.reportFallback(b.diags, .reference, b.loc(el), "image '{s}' couldn't be loaded", .{href}, "not rendered", .{});
+                return;
+            };
+            if (std.ascii.endsWithIgnoreCase(href, ".svg") or std.ascii.endsWithIgnoreCase(href, ".svgz")) {
+                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
+                return;
+            }
+            bytes = owned.?;
+        }
+        var px = wic.decode(b.gpa, bytes, 64 * 1024 * 1024) catch |e| {
+            diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image can't be decoded ({t})", .{e}, "not rendered", .{});
+            return;
+        };
+        defer px.deinit(b.gpa);
+        const iw: f32 = @floatFromInt(px.width);
+        const ih: f32 = @floatFromInt(px.height);
+        const x = b.lengthAttr(el, "x", .x, s, 0);
+        const y = b.lengthAttr(el, "y", .y, s, 0);
+        const has_w = b.doc.attr(el, "width") != null;
+        const has_h = b.doc.attr(el, "height") != null;
+        var w = b.lengthAttr(el, "width", .x, s, iw);
+        var h = b.lengthAttr(el, "height", .y, s, ih);
+        // SVG 2: width/height auto keep the image's aspect ratio.
+        if (has_w and !has_h) h = w * ih / iw;
+        if (has_h and !has_w) w = h * iw / ih;
+        if (!(w > 0) or !(h > 0) or !s.visible) return;
+        const ar = b.aspectRatio(el);
+        const vbt = attrs.viewBoxTransform(.{ .x = 0, .y = 0, .w = iw, .h = ih }, ar, w, h);
+        const dest = (Rect{ .x = 0, .y = 0, .w = iw, .h = ih }).transform(vbt);
+        const placed: Rect = .{ .x = dest.x + x, .y = dest.y + y, .w = dest.w, .h = dest.h };
+        const pixels = try b.alloc().dupe(u8, px.data);
+        const ii = try b.d.addImage(.{ .width = px.width, .height = px.height, .pixels = pixels });
+        const overflows = placed.x < x - 0.01 or placed.y < y - 0.01 or placed.right() > x + w + 0.01 or placed.bottom() > y + h + 0.01;
+        if (overflows) {
+            const clip = try b.rectClip(.{ .x = x, .y = y, .w = w, .h = h });
+            try b.d.add(.{ .push = .{ .clip = clip, .transform = m } });
+        }
+        try b.d.add(.{ .image = .{ .image = ii, .dest = placed, .nearest = s.pixelated, .transform = m } });
+        if (overflows) try b.d.add(.pop);
+    }
+
+    // ------------------------------------------------------------ shapes
+
+    /// The shape's geometry in user units into `b.pb` (reset first). False if it draws nothing.
+    pub fn shapePath(b: *Builder, el: u32, s: *const Style) Error!bool {
+        const a = b.gpa;
+        b.pb.reset();
+        switch (b.doc.tag(el)) {
+            .path => {
+                const d = b.doc.attr(el, "d") orelse return false;
+                const r = attrs.parsePath(a, d, &b.pb, b.doc.limits.max_path_commands) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.LimitExceeded => {
+                        diag.report(b.diags, .limit, b.loc(el), "path has more than {d} commands; not rendered", .{b.doc.limits.max_path_commands});
+                        return false;
+                    },
+                };
+                if (r.error_at) |at| {
+                    const snippet = d[at..@min(d.len, at + 12)];
+                    diag.reportFallback(b.diags, .syntax, b.loc(el), "error in path data at offset {d} ('{s}')", .{ at, snippet }, "drawn up to there", .{});
+                }
+            },
+            .rect => {
+                const x = b.lengthAttr(el, "x", .x, s, 0);
+                const y = b.lengthAttr(el, "y", .y, s, 0);
+                const w = b.lengthAttr(el, "width", .x, s, 0);
+                const h = b.lengthAttr(el, "height", .y, s, 0);
+                if (w < 0 or h < 0) diag.report(b.diags, .invalid_value, b.loc(el), "negative width or height on <rect>; not rendered", .{});
+                if (!(w > 0) or !(h > 0)) return false;
+                const rx_attr = b.doc.attr(el, "rx") != null;
+                const ry_attr = b.doc.attr(el, "ry") != null;
+                var rx = b.lengthAttr(el, "rx", .x, s, 0);
+                var ry = b.lengthAttr(el, "ry", .y, s, 0);
+                if (rx_attr and !ry_attr) ry = rx;
+                if (ry_attr and !rx_attr) rx = ry;
+                rx = std.math.clamp(rx, 0, w / 2);
+                ry = std.math.clamp(ry, 0, h / 2);
+                if (rx > 0 and ry > 0) {
+                    try b.pb.moveTo(a, .{ .x = x + rx, .y = y });
+                    try b.pb.lineTo(a, .{ .x = x + w - rx, .y = y });
+                    try b.pb.arcTo(a, rx, ry, 0, false, true, .{ .x = x + w, .y = y + ry });
+                    try b.pb.lineTo(a, .{ .x = x + w, .y = y + h - ry });
+                    try b.pb.arcTo(a, rx, ry, 0, false, true, .{ .x = x + w - rx, .y = y + h });
+                    try b.pb.lineTo(a, .{ .x = x + rx, .y = y + h });
+                    try b.pb.arcTo(a, rx, ry, 0, false, true, .{ .x = x, .y = y + h - ry });
+                    try b.pb.lineTo(a, .{ .x = x, .y = y + ry });
+                    try b.pb.arcTo(a, rx, ry, 0, false, true, .{ .x = x + rx, .y = y });
+                } else {
+                    try b.pb.moveTo(a, .{ .x = x, .y = y });
+                    try b.pb.lineTo(a, .{ .x = x + w, .y = y });
+                    try b.pb.lineTo(a, .{ .x = x + w, .y = y + h });
+                    try b.pb.lineTo(a, .{ .x = x, .y = y + h });
+                }
+                try b.pb.close(a);
+            },
+            .circle, .ellipse => {
+                const cx = b.lengthAttr(el, "cx", .x, s, 0);
+                const cy = b.lengthAttr(el, "cy", .y, s, 0);
+                var rx: f32 = undefined;
+                var ry: f32 = undefined;
+                if (b.doc.tag(el) == .circle) {
+                    rx = b.lengthAttr(el, "r", .other, s, 0);
+                    ry = rx;
+                } else {
+                    rx = b.lengthAttr(el, "rx", .x, s, -1);
+                    ry = b.lengthAttr(el, "ry", .y, s, -1);
+                    // SVG 2: missing or negative (invalid) means auto: the other radius.
+                    if (rx < 0) rx = ry;
+                    if (ry < 0) ry = rx;
+                }
+                if (rx < 0 or ry < 0) diag.report(b.diags, .invalid_value, b.loc(el), "negative radius on <{s}>; not rendered", .{b.doc.localName(el)});
+                if (!(rx > 0) or !(ry > 0)) return false;
+                try ellipse(&b.pb, a, cx, cy, rx, ry);
+            },
+            .line => {
+                try b.pb.moveTo(a, .{ .x = b.lengthAttr(el, "x1", .x, s, 0), .y = b.lengthAttr(el, "y1", .y, s, 0) });
+                try b.pb.lineTo(a, .{ .x = b.lengthAttr(el, "x2", .x, s, 0), .y = b.lengthAttr(el, "y2", .y, s, 0) });
+            },
+            .polyline, .polygon => {
+                const v = b.doc.attr(el, "points") orelse return false;
+                const r = try attrs.parsePoints(b.scratch, v);
+                if (!r.ok) diag.reportFallback(b.diags, .syntax, b.loc(el), "error in points", .{}, "drawn up to there", .{});
+                if (r.points.len < 2) return false;
+                try b.pb.moveTo(a, r.points[0]);
+                for (r.points[1..]) |p| try b.pb.lineTo(a, p);
+                if (b.doc.tag(el) == .polygon) try b.pb.close(a);
+            },
+            else => return false,
+        }
+        return b.pb.verbs.items.len > 0;
+    }
+
+    fn renderShape(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
+        if (!try b.shapePath(el, s)) return;
+        const a = b.alloc();
+        const path = try b.pb.finish(a, s.fill_rule);
+        const pi = try b.d.addPath(path);
+        const bbox = path.bounds();
+        for (s.paint_order) |item| switch (item) {
+            .fill => if (s.visible) {
+                if (try b.paintFor(s.fill, s, bbox, el)) |paint| {
+                    try b.d.add(.{ .fill = .{ .path = pi, .paint = paint, .opacity = s.fill_opacity, .transform = m } });
+                }
+            },
+            .stroke => if (s.visible) try b.strokePath(pi, path, s, bbox, el, m),
+            .markers => switch (b.doc.tag(el)) {
+                .path, .line, .polyline, .polygon => try b.renderMarkers(path, s, m),
+                else => {},
+            },
+        };
+    }
+
+    /// Adds a stroke command for path `pi` if the style strokes. Shared with text.
+    pub fn strokePath(b: *Builder, pi: u32, path: draw.Path, s: *const Style, bbox: ?Rect, el: u32, m: Matrix) Error!void {
+        if (s.stroke == .none) return;
+        const width = b.length(s.stroke_width, .other, s);
+        if (!(width > 0)) return;
+        const paint = try b.paintFor(s.stroke, s, bbox, el) orelse return;
+        var stroke: draw.Stroke = .{
+            .width = width,
+            .cap = s.stroke_linecap,
+            .join = s.stroke_linejoin,
+            .miter_limit = s.stroke_miterlimit,
+            .non_scaling = s.non_scaling_stroke,
+        };
+        if (s.stroke_dasharray) |da| {
+            var sum: f32 = 0;
+            const n = if (da.len % 2 == 1) da.len * 2 else da.len;
+            const dashes = try b.alloc().alloc(f32, n);
+            for (dashes, 0..) |*x, i| {
+                x.* = b.length(da[i % da.len], .other, s);
+                sum += x.*;
+            }
+            if (sum > 0 and std.math.isFinite(sum)) {
+                stroke.dashes = dashes;
+                stroke.dash_offset = b.length(s.stroke_dashoffset, .other, s);
+            }
+        }
+        const si = try b.d.addStroke(stroke);
+        try b.d.add(.{ .stroke = .{ .path = pi, .paint = paint, .opacity = s.stroke_opacity, .stroke = si, .transform = m } });
+        // Zero-length subpaths with round or square caps draw a dot (SVG 2 §13.6.5);
+        // Direct2D draws nothing for them.
+        if (stroke.cap != .butt) try b.zeroLengthCaps(path, stroke, paint, s, m);
+    }
+
+    fn zeroLengthCaps(b: *Builder, path: draw.Path, stroke: draw.Stroke, paint: draw.Paint, s: *const Style, m: Matrix) Error!void {
+        var pi: usize = 0;
+        var vi: usize = 0;
+        while (vi < path.verbs.len) {
+            if (path.verbs[vi] != .move) {
+                vi += 1;
+                continue;
+            }
+            const start = path.points[pi];
+            var all_same = true;
+            var segs: usize = 0;
+            var k = vi + 1;
+            var q = pi + 1;
+            while (k < path.verbs.len and path.verbs[k] != .move) : (k += 1) {
+                const n: usize = switch (path.verbs[k]) {
+                    .line => 1,
+                    .quad => 2,
+                    .cubic => 3,
+                    else => 0,
+                };
+                for (path.points[q..][0..n]) |p| if (!p.eql(start)) {
+                    all_same = false;
+                };
+                if (path.verbs[k] != .close) segs += 1;
+                q += n;
+            }
+            if (all_same and (segs > 0 or (k > vi + 1 and path.verbs[vi + 1] == .close))) {
+                const a = b.alloc();
+                const g = b.gpa;
+                const r = stroke.width / 2;
+                b.pb.reset();
+                if (stroke.cap == .round) {
+                    try ellipse(&b.pb, g, start.x, start.y, r, r);
+                } else {
+                    try b.pb.moveTo(g, .{ .x = start.x - r, .y = start.y - r });
+                    try b.pb.lineTo(g, .{ .x = start.x + r, .y = start.y - r });
+                    try b.pb.lineTo(g, .{ .x = start.x + r, .y = start.y + r });
+                    try b.pb.lineTo(g, .{ .x = start.x - r, .y = start.y + r });
+                    try b.pb.close(g);
+                }
+                const dot = try b.d.addPath(try b.pb.finish(a, .nonzero));
+                try b.d.add(.{ .fill = .{ .path = dot, .paint = paint, .opacity = s.stroke_opacity, .transform = m } });
+            }
+            vi = k;
+            pi = q;
+        }
+    }
+
+    // ------------------------------------------------------------ paint servers
+
+    /// The paint for a fill or stroke, or null to draw nothing.
+    pub fn paintFor(b: *Builder, p: style_mod.Paint, s: *const Style, bbox: ?Rect, el: u32) Error!?draw.Paint {
+        switch (p) {
+            .none => return null,
+            .color => |c| {
+                const rgba = s.resolve(c);
+                if (rgba.a <= 0) return null;
+                return .{ .solid = .{ .r = rgba.r, .g = rgba.g, .b = rgba.b, .a = rgba.a } };
+            },
+            .url => |u| {
+                const fallback = struct {
+                    fn f(s_: *const Style, fb: ?style_mod.PaintFallback) ?draw.Paint {
+                        const x = fb orelse return null;
+                        return switch (x) {
+                            .none => null,
+                            .color => |c| blk: {
+                                const rgba = s_.resolve(c);
+                                break :blk .{ .solid = .{ .r = rgba.r, .g = rgba.g, .b = rgba.b, .a = rgba.a } };
+                            },
+                        };
+                    }
+                }.f;
+                const target = b.doc.byId(u.id) orelse {
+                    diag.reportFallback(b.diags, .reference, b.loc(el), "paint server '#{s}' doesn't exist", .{u.id}, "{s}", .{if (u.fallback != null) "using the fallback colour" else "drawn as none"});
+                    return fallback(s, u.fallback);
+                };
+                switch (b.doc.tag(target)) {
+                    .linearGradient, .radialGradient => return b.gradient(target, bbox, el) catch |e| switch (e) {
+                        error.InvalidReference => fallback(s, u.fallback),
+                        else => |x| return x,
+                    },
+                    .pattern => {
+                        b.reportOnce(.unsupported, b.loc(target), "pattern", "<pattern> is not supported yet; using the fallback or none", .{});
+                        return fallback(s, u.fallback);
+                    },
+                    else => {
+                        diag.reportFallback(b.diags, .reference, b.loc(el), "'#{s}' is a <{s}>, not a paint server", .{ u.id, b.doc.localName(target) }, "drawn as none", .{});
+                        return fallback(s, u.fallback);
+                    },
+                }
+            },
+        }
+    }
+
+    /// An attribute looked up along a gradient's href chain. Geometry attributes (x1, cx...)
+    /// only come from gradients of the same kind as `start`; gradientUnits, gradientTransform
+    /// and spreadMethod come from either kind (SVG 2 §14.2, §14.3).
+    fn chainAttr(b: *Builder, start: u32, name: []const u8) ?struct { value: []const u8, el: u32 } {
+        const shared = std.mem.eql(u8, name, "gradientUnits") or std.mem.eql(u8, name, "gradientTransform") or
+            std.mem.eql(u8, name, "spreadMethod") or std.mem.eql(u8, name, "patternUnits") or std.mem.eql(u8, name, "patternTransform");
+        const kind = b.doc.tag(start);
+        var el = start;
+        var depth: u32 = 0;
+        while (depth < 32) : (depth += 1) {
+            if (shared or b.doc.tag(el) == kind) {
+                if (b.doc.attr(el, name)) |v| return .{ .value = v, .el = el };
+            }
+            const next = b.doc.href(el) orelse return null;
+            if (next == start) return null;
+            switch (b.doc.tag(next)) {
+                .linearGradient, .radialGradient, .pattern => el = next,
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    fn gradient(b: *Builder, el: u32, bbox: ?Rect, user: u32) (Error || error{InvalidReference})!?draw.Paint {
+        if (!try b.enter(el)) return error.InvalidReference;
+        defer b.leave(el);
+        // Stops: from the first gradient in the chain that has any.
+        var stops_el = el;
+        var depth: u32 = 0;
+        while (depth < 32) : (depth += 1) {
+            if (b.hasStops(stops_el)) break;
+            const next = b.doc.href(stops_el) orelse break;
+            if (next == el) break;
+            switch (b.doc.tag(next)) {
+                .linearGradient, .radialGradient => stops_el = next,
+                else => break,
+            }
+        }
+        var stops: std.ArrayList(draw.Stop) = .empty;
+        var last_offset: f32 = 0;
+        var it = b.doc.children(stops_el);
+        while (it.next()) |c| {
+            if (b.doc.tag(c) != .stop) continue;
+            if (stops.items.len >= b.doc.limits.max_gradient_stops) break;
+            const st = try b.styler.originalStyle(c);
+            var offset: f32 = 0;
+            if (b.doc.attr(c, "offset")) |v| {
+                if (attrs.parseLength(v)) |l| {
+                    offset = if (l.unit == .percent) l.value / 100 else if (l.unit == .none) l.value else 0;
+                }
+            }
+            offset = std.math.clamp(offset, 0, 1);
+            offset = @max(offset, last_offset);
+            last_offset = offset;
+            const rgba = st.resolve(st.stop_color);
+            try stops.append(b.alloc(), .{ .offset = offset, .color = .{ .r = rgba.r, .g = rgba.g, .b = rgba.b, .a = rgba.a * st.stop_opacity } });
+        }
+        if (stops.items.len == 0) return null;
+        if (stops.items.len == 1) return .{ .solid = stops.items[0].color };
+
+        const obb = if (b.chainAttr(el, "gradientUnits")) |u| !std.mem.eql(u8, attrs.trim(u.value), "userSpaceOnUse") else true;
+        var units: Matrix = .identity;
+        if (obb) {
+            const box = bbox orelse return null;
+            if (!(box.w > 0) or !(box.h > 0)) return null; // not rendered (SVG 2 §14.2)
+            units = .{ .a = box.w, .d = box.h, .e = box.x, .f = box.y };
+        }
+        var gt: Matrix = .identity;
+        if (b.chainAttr(el, "gradientTransform")) |t| {
+            gt = attrs.parseTransform(t.value) orelse blk: {
+                diag.report(b.diags, .invalid_value, b.loc(t.el), "invalid gradientTransform; ignored", .{});
+                break :blk .identity;
+            };
+            // A non-invertible transform collapses the gradient to nothing (undefined in the
+            // spec); draw it untransformed instead, as resvg does, and say so.
+            if (gt.invert() == null) {
+                diag.reportFallback(b.diags, .invalid_value, b.loc(t.el), "gradientTransform=\"{s}\" can't be inverted", .{attrs.trim(t.value)}, "ignored", .{});
+                gt = .identity;
+            }
+        }
+        const spread: draw.Spread = if (b.chainAttr(el, "spreadMethod")) |sm| (if (std.mem.eql(u8, attrs.trim(sm.value), "reflect")) .reflect else if (std.mem.eql(u8, attrs.trim(sm.value), "repeat")) .repeat else .pad) else .pad;
+        const st = try b.styler.originalStyle(el);
+        const coord = struct {
+            fn f(bb: *Builder, e: u32, name: []const u8, default: []const u8, is_obb: bool, axis: Axis, s_: *const Style) f32 {
+                const v = if (bb.chainAttr(e, name)) |x| x.value else default;
+                const l = attrs.parseLength(v) orelse attrs.parseLength(default).?;
+                if (is_obb) return if (l.unit == .percent) l.value / 100 else (style_mod.absoluteLength(l, s_.font_size, 16) orelse l.value);
+                return bb.length(l, axis, s_);
+            }
+        }.f;
+        var g: draw.Gradient = .{
+            .kind = if (b.doc.tag(el) == .linearGradient) .linear else .radial,
+            .p1 = undefined,
+            .p2 = undefined,
+            .spread = spread,
+            .transform = units.pre(gt),
+            .stops = stops.items,
+        };
+        if (g.kind == .linear) {
+            g.p1 = .{ .x = coord(b, el, "x1", "0%", obb, .x, st), .y = coord(b, el, "y1", "0%", obb, .y, st) };
+            g.p2 = .{ .x = coord(b, el, "x2", "100%", obb, .x, st), .y = coord(b, el, "y2", "0%", obb, .y, st) };
+        } else {
+            const cx = coord(b, el, "cx", "50%", obb, .x, st);
+            const cy = coord(b, el, "cy", "50%", obb, .y, st);
+            const r = coord(b, el, "r", "50%", obb, .other, st);
+            if (!(r > 0)) return .{ .solid = stops.items[stops.items.len - 1].color };
+            var fx = if (b.chainAttr(el, "fx") != null) coord(b, el, "fx", "50%", obb, .x, st) else cx;
+            var fy = if (b.chainAttr(el, "fy") != null) coord(b, el, "fy", "50%", obb, .y, st) else cy;
+            if (b.chainAttr(el, "fr")) |fr| {
+                if (coord(b, el, "fr", "0%", obb, .other, st) != 0)
+                    diag.reportFallback(b.diags, .approximation, b.loc(fr.el), "radial gradient focal radius (fr)", .{}, "drawn with fr=0", .{});
+            }
+            // A focal point outside the circle is moved onto it (SVG 1.1 behaviour).
+            const dx = fx - cx;
+            const dy = fy - cy;
+            const dist = @sqrt(dx * dx + dy * dy);
+            if (dist > r * 0.999) {
+                const k = r * 0.999 / dist;
+                fx = cx + dx * k;
+                fy = cy + dy * k;
+                diag.reportFallback(b.diags, .approximation, b.loc(el), "radial gradient focal point outside the circle", .{}, "moved onto the circle", .{});
+            }
+            g.p1 = .{ .x = cx, .y = cy };
+            g.p2 = .{ .x = fx, .y = fy };
+            g.r = r;
+        }
+        _ = user;
+        return .{ .gradient = try b.d.addGradient(g) };
+    }
+
+    fn hasStops(b: *Builder, el: u32) bool {
+        var it = b.doc.children(el);
+        while (it.next()) |c| if (b.doc.tag(c) == .stop) return true;
+        return false;
+    }
+
+    // ------------------------------------------------------------ clip paths
+
+    /// The bounding box of an element's geometry in its own user space (fill area, without
+    /// its transform). Null for elements without geometry.
+    pub fn bboxOf(b: *Builder, el: u32, s: *const Style) Error!?Rect {
+        const tag = b.doc.tag(el);
+        if (tag.isShape()) {
+            if (!try b.shapePath(el, s)) return null;
+            return (draw.Path{ .verbs = b.pb.verbs.items, .points = b.pb.points.items }).bounds();
+        }
+        switch (tag) {
+            .g, .a, .svg, .@"switch", .clipPath => {
+                var acc: ?Rect = null;
+                var it = b.doc.children(el);
+                while (it.next()) |c| {
+                    const ct = b.doc.tag(c);
+                    if (ct == .text_node or ct.isNeverRendered()) continue;
+                    const cs = try b.styler.compute(c, s);
+                    if (!cs.display) continue;
+                    if (try b.bboxOf(c, &cs)) |r| acc = Rect.unite(acc, r.transform(b.transformAttr(c, &cs)));
+                }
+                return acc;
+            },
+            .use => {
+                const target = b.doc.href(el) orelse return null;
+                if (!try b.enter(target)) return null;
+                defer b.leave(target);
+                const ts = try b.styler.compute(target, s);
+                const r = try b.bboxOf(target, &ts) orelse return null;
+                const off = Matrix.translate(b.lengthAttr(el, "x", .x, s, 0), b.lengthAttr(el, "y", .y, s, 0));
+                return r.transform(off.pre(b.transformAttr(target, &ts)));
+            },
+            .text => return text.bbox(b, el, s),
+            else => return null,
+        }
+    }
+
+    pub const ClipError = Error || error{InvalidReference};
+
+    /// Builds the clip for `clip-path: url(#id)` on `user`, in `user`'s coordinate system
+    /// (including its transform).
+    fn buildClip(b: *Builder, id: []const u8, user: u32, user_style: *const Style) ClipError!?u32 {
+        const el = b.doc.byId(id) orelse {
+            diag.reportFallback(b.diags, .reference, b.loc(user), "clip-path refers to '#{s}', which doesn't exist", .{id}, "drawn unclipped", .{});
+            return error.InvalidReference;
+        };
+        if (b.doc.tag(el) != .clipPath) {
+            diag.reportFallback(b.diags, .reference, b.loc(user), "clip-path refers to a <{s}>, not a <clipPath>", .{b.doc.localName(el)}, "drawn unclipped", .{});
+            return error.InvalidReference;
+        }
+        if (!try b.enter(el)) return error.InvalidReference;
+        defer b.leave(el);
+        const cs = try b.styler.originalStyle(el);
+        // The clipPath's transform is in the user space of the element being clipped, so it
+        // applies outside the objectBoundingBox mapping.
+        var base = b.transformAttr(el, cs);
+        if (b.doc.attr(el, "clipPathUnits")) |u| if (std.mem.eql(u8, attrs.trim(u), "objectBoundingBox")) {
+            const box = try b.bboxOf(user, user_style) orelse return try b.d.addClip(.{ .items = &.{} });
+            base = base.pre(Matrix{ .a = box.w, .d = box.h, .e = box.x, .f = box.y });
+        };
+        var items: std.ArrayList(draw.ClipItem) = .empty;
+        var it = b.doc.children(el);
+        while (it.next()) |c| try b.clipChild(c, cs, base, &items);
+        var parent: ?u32 = null;
+        if (cs.clip_path) |pid| parent = b.buildClip(pid, user, user_style) catch |e| switch (e) {
+            error.InvalidReference => null,
+            else => |x| return x,
+        };
+        return try b.d.addClip(.{ .items = items.items, .parent = parent });
+    }
+
+    fn clipChild(b: *Builder, c: u32, parent: *const Style, base: Matrix, items: *std.ArrayList(draw.ClipItem)) Error!void {
+        const tag = b.doc.tag(c);
+        if (tag == .text_node or tag.isNeverRendered()) return;
+        const s = try b.styler.compute(c, parent);
+        if (!s.display or !s.visible) return;
+        const m = base.pre(b.transformAttr(c, &s));
+        if (s.clip_path != null) b.reportOnce(.unsupported, b.loc(c), "clip-child-clip", "clip-path on a child of <clipPath> is not supported; ignored", .{});
+        switch (tag) {
+            .path, .rect, .circle, .ellipse, .line, .polyline, .polygon => {
+                if (!try b.shapePath(c, &s)) return;
+                const p = try b.d.addPath(try b.pb.finish(b.alloc(), s.clip_rule));
+                try items.append(b.alloc(), .{ .path = p, .transform = m });
+            },
+            .text => {
+                if (try text.outlinePath(b, c, &s)) |p| try items.append(b.alloc(), .{ .path = p, .transform = m });
+            },
+            .use => {
+                const target = b.doc.href(c) orelse return;
+                if (!try b.enter(target)) return;
+                defer b.leave(target);
+                const off = m.pre(Matrix.translate(b.lengthAttr(c, "x", .x, &s, 0), b.lengthAttr(c, "y", .y, &s, 0)));
+                switch (b.doc.tag(target)) {
+                    .path, .rect, .circle, .ellipse, .line, .polyline, .polygon, .text => try b.clipChild(target, &s, off, items),
+                    else => diag.report(b.diags, .invalid_value, b.loc(c), "<use> inside <clipPath> must refer to a shape or text; ignored", .{}),
+                }
+            },
+            else => diag.report(b.diags, .invalid_value, b.loc(c), "<{s}> isn't allowed in <clipPath>; ignored", .{b.doc.localName(c)}),
+        }
+    }
+
+    // ------------------------------------------------------------ markers
+
+    const Vertex = struct { p: Point, in_dir: ?Point, out_dir: ?Point };
+
+    fn renderMarkers(b: *Builder, path: draw.Path, s: *const Style, m: Matrix) Error!void {
+        if (s.marker_start == null and s.marker_mid == null and s.marker_end == null) return;
+        var verts: std.ArrayList(Vertex) = .empty;
+        try markerVertices(b.scratch, path, &verts);
+        if (verts.items.len == 0) return;
+        const sw = b.length(s.stroke_width, .other, s);
+        for (verts.items, 0..) |v, i| {
+            const id = if (i == 0) s.marker_start else if (i == verts.items.len - 1) s.marker_end else s.marker_mid;
+            const mid = id orelse continue;
+            const el = b.doc.byId(mid) orelse {
+                b.reportOnce(.reference, .unknown, mid, "marker '#{s}' doesn't exist; not drawn", .{mid});
+                continue;
+            };
+            if (b.doc.tag(el) != .marker) {
+                b.reportOnce(.reference, b.loc(el), mid, "'#{s}' is not a <marker>; not drawn", .{mid});
+                continue;
+            }
+            try b.renderMarker(el, v, i == 0, sw, m);
+        }
+    }
+
+    fn renderMarker(b: *Builder, el: u32, v: Vertex, is_start: bool, stroke_width: f32, m: Matrix) Error!void {
+        if (!try b.enter(el)) return;
+        defer b.leave(el);
+        const ms = try b.styler.originalStyle(el);
+        const mw = b.lengthAttr(el, "markerWidth", .x, ms, 3);
+        const mh = b.lengthAttr(el, "markerHeight", .y, ms, 3);
+        if (!(mw > 0) or !(mh > 0)) return;
+        var angle: f32 = 0;
+        const orient = attrs.trim(b.doc.attr(el, "orient") orelse "0");
+        if (std.mem.eql(u8, orient, "auto") or std.mem.eql(u8, orient, "auto-start-reverse")) {
+            angle = vertexAngle(v);
+            if (is_start and std.mem.eql(u8, orient, "auto-start-reverse")) angle += 180;
+        } else {
+            angle = parseAngle(orient) orelse blk: {
+                diag.report(b.diags, .invalid_value, b.loc(el), "invalid orient=\"{s}\"; using 0", .{orient});
+                break :blk 0;
+            };
+        }
+        const scale = if (std.mem.eql(u8, attrs.trim(b.doc.attr(el, "markerUnits") orelse "strokeWidth"), "userSpaceOnUse")) 1 else stroke_width;
+        var vbt: Matrix = .identity;
+        var vp: [2]f32 = .{ mw, mh };
+        if (b.doc.attr(el, "viewBox")) |vbs| {
+            if (attrs.parseViewBox(vbs)) |vb| {
+                if (vb.w == 0 or vb.h == 0) return;
+                vbt = attrs.viewBoxTransform(vb, b.aspectRatio(el), mw, mh);
+                vp = .{ vb.w, vb.h };
+            }
+        }
+        const ref = vbt.apply(.{ .x = b.lengthAttr(el, "refX", .x, ms, 0), .y = b.lengthAttr(el, "refY", .y, ms, 0) });
+        const outer = m.pre(Matrix.translate(v.p.x, v.p.y)).pre(Matrix.rotate(angle)).pre(Matrix.scale(scale, scale)).pre(Matrix.translate(-ref.x, -ref.y));
+        const clip_it = (ms.overflow orelse .hidden) == .hidden;
+        if (clip_it) {
+            const clip = try b.rectClip(.{ .x = 0, .y = 0, .w = mw, .h = mh });
+            try b.d.add(.{ .push = .{ .clip = clip, .transform = outer } });
+        }
+        const saved = b.viewport;
+        b.viewport = vp;
+        defer b.viewport = saved;
+        try b.renderChildren(el, ms, outer.pre(vbt));
+        if (clip_it) try b.d.add(.pop);
+    }
+};
+
+/// An angle in degrees: a number, or with deg/rad/grad/turn.
+fn parseAngle(s: []const u8) ?f32 {
+    var sc: attrs.Scanner = .{ .s = s };
+    const v = sc.number() orelse return null;
+    const unit = s[sc.i..];
+    if (unit.len == 0 or std.mem.eql(u8, unit, "deg")) return v;
+    if (std.mem.eql(u8, unit, "rad")) return std.math.radiansToDegrees(v);
+    if (std.mem.eql(u8, unit, "grad")) return v * 0.9;
+    if (std.mem.eql(u8, unit, "turn")) return v * 360;
+    return null;
+}
+
+fn vertexAngle(v: Builder.Vertex) f32 {
+    const deg = struct {
+        fn f(p: Point) f32 {
+            return std.math.radiansToDegrees(std.math.atan2(p.y, p.x));
+        }
+    }.f;
+    if (v.in_dir != null and v.out_dir != null) {
+        const a1 = deg(v.in_dir.?);
+        var a2 = deg(v.out_dir.?);
+        if (a2 - a1 > 180) a2 -= 360;
+        if (a1 - a2 > 180) a2 += 360;
+        return (a1 + a2) / 2;
+    }
+    if (v.out_dir) |o| return deg(o);
+    if (v.in_dir) |i| return deg(i);
+    return 0;
+}
+
+/// Marker positions with incoming and outgoing directions (SVG 2 §13.7.3).
+fn markerVertices(arena: std.mem.Allocator, path: draw.Path, out: *std.ArrayList(Builder.Vertex)) !void {
+    var pi: usize = 0;
+    var cur: Point = .{ .x = 0, .y = 0 };
+    var start: Point = cur;
+    var start_index: usize = 0;
+    for (path.verbs) |verb| switch (verb) {
+        .move => {
+            cur = path.points[pi];
+            start = cur;
+            pi += 1;
+            start_index = out.items.len;
+            try out.append(arena, .{ .p = cur, .in_dir = null, .out_dir = null });
+        },
+        .line, .quad, .cubic => {
+            const n: usize = switch (verb) {
+                .line => 1,
+                .quad => 2,
+                else => 3,
+            };
+            const pts = path.points[pi..][0..n];
+            const end = pts[n - 1];
+            // Directions: first/last control points that differ from the endpoints.
+            var d0 = pts[0].sub(cur);
+            if (d0.length() == 0) for (pts) |q| {
+                if (!q.eql(cur)) {
+                    d0 = q.sub(cur);
+                    break;
+                }
+            };
+            var d1 = end.sub(if (n >= 2) pts[n - 2] else cur);
+            if (d1.length() == 0) d1 = end.sub(cur);
+            if (out.items.len > 0) out.items[out.items.len - 1].out_dir = d0;
+            try out.append(arena, .{ .p = end, .in_dir = d1, .out_dir = null });
+            cur = end;
+            pi += n;
+        },
+        .close => {
+            // The closing segment back to the start, then the start vertex gets the closing
+            // direction as its incoming one.
+            const d = start.sub(cur);
+            if (d.length() > 0) {
+                if (out.items.len > 0) out.items[out.items.len - 1].out_dir = d;
+                try out.append(arena, .{ .p = start, .in_dir = d, .out_dir = out.items[start_index].out_dir });
+            } else if (out.items.len > 0) {
+                out.items[out.items.len - 1].out_dir = out.items[start_index].out_dir;
+            }
+            out.items[start_index].in_dir = out.items[out.items.len - 1].in_dir;
+            cur = start;
+        },
+    };
+}
+
+/// An ellipse as four cubic Béziers.
+pub fn ellipse(pb: *draw.PathBuilder, a: std.mem.Allocator, cx: f32, cy: f32, rx: f32, ry: f32) !void {
+    const k: f32 = 0.5522847498;
+    try pb.moveTo(a, .{ .x = cx + rx, .y = cy });
+    try pb.cubicTo(a, .{ .x = cx + rx, .y = cy + ry * k }, .{ .x = cx + rx * k, .y = cy + ry }, .{ .x = cx, .y = cy + ry });
+    try pb.cubicTo(a, .{ .x = cx - rx * k, .y = cy + ry }, .{ .x = cx - rx, .y = cy + ry * k }, .{ .x = cx - rx, .y = cy });
+    try pb.cubicTo(a, .{ .x = cx - rx, .y = cy - ry * k }, .{ .x = cx - rx * k, .y = cy - ry }, .{ .x = cx, .y = cy - ry });
+    try pb.cubicTo(a, .{ .x = cx + rx * k, .y = cy - ry }, .{ .x = cx + rx, .y = cy - ry * k }, .{ .x = cx + rx, .y = cy });
+    try pb.close(a);
+}

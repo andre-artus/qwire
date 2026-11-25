@@ -1,0 +1,841 @@
+//! Computed style: presentation attributes, stylesheets and `style` attributes through the
+//! CSS cascade, inheritance, custom properties, and theming (`color-scheme`, `light-dark()`,
+//! `prefers-color-scheme`, `currentColor`, host variables).
+//!
+//! Which declarations apply to an element doesn't depend on its parent, so it's computed once
+//! per element; computed values do depend on the parent, and are computed during the build
+//! walk, so `use` instances inherit from the `use` element as SVG requires.
+
+const std = @import("std");
+const css = @import("css");
+const diag = @import("diag");
+const draw = @import("draw");
+const font = @import("font");
+const names = @import("names.zig");
+const attrs = @import("attrs.zig");
+const document = @import("document.zig");
+const Document = document.Document;
+const Property = names.Property;
+const Token = css.Token;
+const Length = css.Length;
+
+pub const Theme = struct {
+    /// Answers `prefers-color-scheme` and `light-dark()` for elements whose `color-scheme`
+    /// allows it.
+    color_scheme: css.ColorScheme = .light,
+    /// The initial value of `color`, so `currentColor` matches the host's text.
+    current_color: draw.Color = .black,
+    /// Host custom properties (`--accent` → `#4493f8`), visible to `var()` everywhere.
+    variables: []const Variable = &.{},
+
+    pub const Variable = struct { name: []const u8, value: []const u8 };
+};
+
+pub const PaintFallback = union(enum) { none, color: css.Color };
+
+pub const Paint = union(enum) {
+    none,
+    color: css.Color,
+    url: struct { id: []const u8, fallback: ?PaintFallback },
+};
+
+pub const PaintOrderItem = enum(u2) { fill, stroke, markers };
+
+pub const Baseline = enum(u8) { auto, alphabetic, ideographic, middle, central, mathematical, hanging, text_bottom, text_top };
+
+pub const BaselineShift = union(enum) { baseline, sub, super, length: Length };
+
+pub const Overflow = enum(u8) { visible, hidden };
+
+pub const Style = struct {
+    // ---- inherited
+    fill: Paint = .{ .color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } } },
+    fill_opacity: f32 = 1,
+    fill_rule: draw.FillRule = .nonzero,
+    stroke: Paint = .none,
+    stroke_width: Length = .{ .value = 1 },
+    stroke_opacity: f32 = 1,
+    stroke_linecap: draw.LineCap = .butt,
+    stroke_linejoin: draw.LineJoin = .miter,
+    stroke_miterlimit: f32 = 4,
+    stroke_dasharray: ?[]const Length = null,
+    stroke_dashoffset: Length = .{ .value = 0 },
+    color: css.Rgba = .{ .r = 0, .g = 0, .b = 0 },
+    /// The computed `color-scheme`: which schemes the element supports.
+    scheme_light: bool = true,
+    scheme_dark: bool = false,
+    /// The used scheme, for `light-dark()`.
+    scheme: css.ColorScheme = .light,
+    visible: bool = true,
+    font_family: []const []const u8 = &.{},
+    font_size: f32 = 16,
+    font_weight: u16 = 400,
+    font_style: font.Style = .normal,
+    text_anchor: enum(u8) { start, middle, end } = .start,
+    letter_spacing: f32 = 0,
+    word_spacing: f32 = 0,
+    paint_order: [3]PaintOrderItem = .{ .fill, .stroke, .markers },
+    clip_rule: draw.FillRule = .nonzero,
+    marker_start: ?[]const u8 = null,
+    marker_mid: ?[]const u8 = null,
+    marker_end: ?[]const u8 = null,
+    dominant_baseline: Baseline = .auto,
+    preserve_space: bool = false,
+    vertical: bool = false,
+    rtl: bool = false,
+    crisp_edges: bool = false,
+    /// `image-rendering: pixelated` (or optimizeSpeed, crisp-edges): nearest-neighbour.
+    pixelated: bool = false,
+    // ---- not inherited
+    opacity: f32 = 1,
+    display: bool = true,
+    overflow: ?Overflow = null,
+    clip_path: ?[]const u8 = null,
+    mask: ?[]const u8 = null,
+    filter: bool = false,
+    stop_color: css.Color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } },
+    stop_opacity: f32 = 1,
+    baseline_shift: BaselineShift = .baseline,
+    alignment_baseline: Baseline = .auto,
+    non_scaling_stroke: bool = false,
+    /// The CSS `transform` property (the attribute is handled by the builder).
+    transform: ?draw.Matrix = null,
+    /// `transform-origin` (null: 0 0, the SVG default).
+    transform_origin: ?[2]Length = null,
+    /// Custom properties in scope.
+    vars: ?*const css.Variables = null,
+
+    /// Resets the non-inherited properties to their initial values (for a child).
+    fn inheritFrom(parent: *const Style) Style {
+        var s = parent.*;
+        const initial: Style = .{};
+        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "filter", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+            @field(s, f) = @field(initial, f);
+        }
+        return s;
+    }
+
+    /// `css.Color` to RGBA, with `currentColor` resolved against this element.
+    pub fn resolve(s: *const Style, c: css.Color) css.Rgba {
+        return switch (c) {
+            .rgba => |x| x,
+            .current_color => s.color,
+        };
+    }
+};
+
+const Source = struct {
+    tokens: []const Token,
+    location: diag.Location,
+};
+
+/// The presentation attributes and cascaded declarations of one element, in application
+/// order (later wins).
+const Declared = struct {
+    custom: []const *const css.Declaration,
+    props: []const struct { prop: Property, src: Source, shorthand: Shorthand },
+
+    const Shorthand = enum { none, font, marker };
+};
+
+pub const Styler = struct {
+    doc: *const Document,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    theme: Theme,
+    diags: ?*diag.Diagnostics,
+    rules: css.RuleSet,
+    declared: []?Declared,
+    root_vars: ?*const css.Variables,
+    reported: std.StringHashMapUnmanaged(void) = .empty,
+    applied: std.ArrayList(css.cascade.Applied) = .empty,
+    /// Styles in the original tree (for gradients, clip paths, markers), memoised.
+    original: []?*const Style,
+    viewport: [2]f32,
+
+    pub fn init(doc: *const Document, gpa: std.mem.Allocator, arena: std.mem.Allocator, theme: Theme, viewport: [2]f32, diags: ?*diag.Diagnostics) !Styler {
+        const declared = try arena.alloc(?Declared, doc.count());
+        @memset(declared, null);
+        const original = try arena.alloc(?*const Style, doc.count());
+        @memset(original, null);
+        var root_vars: ?*const css.Variables = null;
+        if (theme.variables.len > 0) {
+            const v = try arena.create(css.Variables);
+            v.* = .{};
+            for (theme.variables) |hv| {
+                const name = if (std.mem.startsWith(u8, hv.name, "--")) hv.name else try std.fmt.allocPrint(arena, "--{s}", .{hv.name});
+                try v.map.put(arena, name, try css.parseValue(arena, hv.value));
+            }
+            root_vars = v;
+        }
+        return .{
+            .doc = doc,
+            .gpa = gpa,
+            .arena = arena,
+            .theme = theme,
+            .diags = diags,
+            .rules = try css.RuleSet.init(arena, doc.stylesheets.items, .{ .color_scheme = theme.color_scheme, .width = viewport[0], .height = viewport[1] }),
+            .declared = declared,
+            .root_vars = root_vars,
+            .original = original,
+            .viewport = viewport,
+        };
+    }
+
+    pub fn deinit(self: *Styler) void {
+        self.applied.deinit(self.gpa);
+    }
+
+    /// The style of the root's parent: initial values with the theme applied.
+    pub fn initial(self: *const Styler) Style {
+        const c = self.theme.current_color;
+        return .{ .color = .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a }, .vars = self.root_vars };
+    }
+
+    /// The style of `el` in the original tree (its real ancestors).
+    pub fn originalStyle(self: *Styler, el: u32) error{OutOfMemory}!*const Style {
+        if (self.original[el]) |s| return s;
+        const parent_style: Style = if (self.doc.parent(el)) |p| (try self.originalStyle(p)).* else self.initial();
+        const s = try self.arena.create(Style);
+        s.* = try self.compute(el, &parent_style);
+        self.original[el] = s;
+        return s;
+    }
+
+    fn reportOnce(self: *Styler, kind: diag.Kind, loc: diag.Location, key: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (self.reported.contains(key)) return;
+        self.reported.put(self.arena, self.arena.dupe(u8, key) catch return, {}) catch return;
+        diag.report(self.diags, kind, loc, fmt, args);
+    }
+
+    fn declare(self: *Styler, el: u32) error{OutOfMemory}!Declared {
+        if (self.declared[el]) |d| return d;
+        const a = self.arena;
+        var custom: std.ArrayList(*const css.Declaration) = .empty;
+        var props: std.ArrayList(@typeInfo(@FieldType(Declared, "props")).pointer.child) = .empty;
+        const loc = self.doc.location(el);
+
+        // 1. Presentation attributes (lowest precedence, SVG 2 §6.6).
+        for (self.doc.attributesOf(el)) |at| {
+            if (at.ns == .xml and std.mem.eql(u8, at.name, "space")) {
+                const v = attrs.trim(at.value);
+                const ws = if (std.mem.eql(u8, v, "preserve")) "pre" else "normal";
+                try props.append(a, .{ .prop = .white_space, .src = .{ .tokens = try css.parseValue(a, ws), .location = loc }, .shorthand = .none });
+                continue;
+            }
+            if (at.ns != .none) continue;
+            const p = Property.fromName(at.name) orelse continue;
+            if (!p.isPresentationAttribute()) continue;
+            try props.append(a, .{ .prop = p, .src = .{ .tokens = try css.parseValue(a, at.value), .location = loc }, .shorthand = .none });
+        }
+
+        // 2. Stylesheets and the style attribute, in cascade order.
+        var inline_decls: []const css.Declaration = &.{};
+        if (self.doc.attr(el, "style")) |st| {
+            inline_decls = css.parseDeclarations(a, st, .{ .diagnostics = self.diags, .location = loc }) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.LimitExceeded => &.{},
+            };
+        }
+        try css.cascade.collect(self.gpa, &self.rules, self.doc.selectorContext(), el, inline_decls, &self.applied);
+        for (self.applied.items) |ap| {
+            const d = ap.declaration;
+            if (d.isCustom()) {
+                try custom.append(a, d);
+                continue;
+            }
+            const src: Source = .{ .tokens = d.value, .location = d.location };
+            if (std.mem.eql(u8, d.name, "font")) {
+                try props.append(a, .{ .prop = .font, .src = src, .shorthand = .font });
+            } else if (std.mem.eql(u8, d.name, "marker")) {
+                try props.append(a, .{ .prop = .marker, .src = src, .shorthand = .marker });
+            } else if (Property.fromName(d.name)) |p| {
+                try props.append(a, .{ .prop = p, .src = src, .shorthand = .none });
+            } else if (!ignorable.has(d.name)) {
+                self.reportOnce(.unsupported, d.location, d.name, "CSS property '{s}' is not supported; ignored", .{d.name});
+            }
+        }
+        const result: Declared = .{ .custom = custom.items, .props = props.items };
+        self.declared[el] = result;
+        return result;
+    }
+
+    /// Computes the style of `el` as a child of `parent`.
+    pub fn compute(self: *Styler, el: u32, parent: *const Style) error{OutOfMemory}!Style {
+        var s = Style.inheritFrom(parent);
+        const d = try self.declare(el);
+        s.vars = try css.Variables.derive(self.arena, parent.vars, d.custom, .{});
+
+        // Winners per property (last declaration wins); shorthands expand in place.
+        var win: [@typeInfo(Property).@"enum".field_names.len]?Source = @splat(null);
+        for (d.props) |p| switch (p.shorthand) {
+            .none => win[@backingInt(p.prop)] = p.src,
+            .marker => {
+                win[@backingInt(Property.marker_start)] = p.src;
+                win[@backingInt(Property.marker_mid)] = p.src;
+                win[@backingInt(Property.marker_end)] = p.src;
+            },
+            .font => win[@backingInt(Property.font)] = p.src,
+        };
+
+        // Properties other values depend on go first.
+        const first = [_]Property{ .color_scheme, .font, .font_size, .color };
+        for (first) |p| if (win[@backingInt(p)]) |src| try self.apply(&s, parent, p, src);
+        // Used colour scheme (CSS Color Adjust §2.1).
+        s.scheme = if (s.scheme_dark and (self.theme.color_scheme == .dark or !s.scheme_light)) .dark else .light;
+        for (win, 0..) |maybe, i| {
+            const p: Property = @fromBackingInt(@intCast(i));
+            if (std.mem.indexOfScalar(Property, &first, p) != null) continue;
+            if (maybe) |src| try self.apply(&s, parent, p, src);
+        }
+        return s;
+    }
+
+    fn apply(self: *Styler, s: *Style, parent: *const Style, p: Property, src: Source) error{OutOfMemory}!void {
+        var tokens = src.tokens;
+        if (css.cascade.hasVar(tokens)) {
+            tokens = try css.cascade.substitute(self.arena, tokens, s.vars, .{}) orelse {
+                diag.reportFallback(self.diags, .invalid_value, src.location, "var() in '{s}' refers to an undefined custom property", .{cssName(p)}, "the property is unset", .{});
+                return self.cssWide(s, parent, p, .unset);
+            };
+        }
+        if (css.values.parseIdent(tokens)) |kw| {
+            if (std.ascii.eqlIgnoreCase(kw, "inherit")) return self.cssWide(s, parent, p, .inherit);
+            if (std.ascii.eqlIgnoreCase(kw, "initial")) return self.cssWide(s, parent, p, .initial);
+            if (std.ascii.eqlIgnoreCase(kw, "unset") or std.ascii.eqlIgnoreCase(kw, "revert") or std.ascii.eqlIgnoreCase(kw, "revert-layer")) return self.cssWide(s, parent, p, .unset);
+        }
+        if (!try self.applyValue(s, parent, p, tokens, src.location)) {
+            diag.report(self.diags, .invalid_value, src.location, "invalid value for '{s}'; ignored", .{cssName(p)});
+        }
+    }
+
+    fn cssWide(self: *Styler, s: *Style, parent: *const Style, p: Property, kind: enum { inherit, initial, unset }) void {
+        const from_parent = kind == .inherit or (kind == .unset and p.inherited());
+        const initial_style = self.initial();
+        const src_style: *const Style = if (from_parent) parent else &initial_style;
+        switch (p) {
+            inline else => |tag| {
+                const field = comptime styleField(tag);
+                if (field.len > 0) @field(s, field) = @field(src_style, field);
+            },
+        }
+    }
+
+    /// Returns false if the value is invalid for the property.
+    fn applyValue(self: *Styler, s: *Style, parent: *const Style, p: Property, t: []const Token, loc: diag.Location) error{OutOfMemory}!bool {
+        const ident = css.values.parseIdent(t);
+        switch (p) {
+            .fill => s.fill = try self.paint(t, s.scheme, loc) orelse return false,
+            .stroke => s.stroke = try self.paint(t, s.scheme, loc) orelse return false,
+            .fill_opacity => s.fill_opacity = opacityValue(t) orelse return false,
+            .stroke_opacity => s.stroke_opacity = opacityValue(t) orelse return false,
+            .opacity => s.opacity = opacityValue(t) orelse return false,
+            .stop_opacity => s.stop_opacity = opacityValue(t) orelse return false,
+            .flood_opacity => _ = opacityValue(t) orelse return false,
+            .fill_rule => s.fill_rule = fillRule(ident) orelse return false,
+            .clip_rule => s.clip_rule = fillRule(ident) orelse return false,
+            .stroke_width => {
+                const l = css.values.parseLength(t) orelse return false;
+                if (l.value < 0) return false;
+                s.stroke_width = l;
+            },
+            .stroke_linecap => s.stroke_linecap = std.meta.stringToEnum(draw.LineCap, ident orelse return false) orelse return false,
+            .stroke_linejoin => {
+                const v = ident orelse return false;
+                s.stroke_linejoin = if (std.mem.eql(u8, v, "miter")) .miter else if (std.mem.eql(u8, v, "round")) .round else if (std.mem.eql(u8, v, "bevel")) .bevel else if (std.mem.eql(u8, v, "miter-clip") or std.mem.eql(u8, v, "arcs")) blk: {
+                    diag.reportFallback(self.diags, .approximation, loc, "stroke-linejoin: {s}", .{v}, "drawn as miter", .{});
+                    break :blk .miter;
+                } else return false;
+            },
+            .stroke_miterlimit => {
+                const v = css.values.parseNumber(t) orelse return false;
+                if (v < 1) return false;
+                s.stroke_miterlimit = v;
+            },
+            .stroke_dasharray => s.stroke_dasharray = (try dashArray(self.arena, t)) orelse return false,
+            .stroke_dashoffset => s.stroke_dashoffset = css.values.parseLength(t) orelse return false,
+            .color => {
+                const c = css.values.parseColor(t, s.scheme) orelse return false;
+                s.color = switch (c) {
+                    .rgba => |x| x,
+                    .current_color => parent.color,
+                };
+            },
+            .color_scheme => {
+                var light = false;
+                var dark = false;
+                var it = css.values.nonWs(t);
+                while (it.next()) |x| {
+                    if (x.kind != .ident) return false;
+                    if (x.isIdent("normal")) {
+                        light = true;
+                    } else if (x.isIdent("light")) light = true else if (x.isIdent("dark")) dark = true else if (!x.isIdent("only")) {}
+                }
+                if (!light and !dark) return false;
+                s.scheme_light = light;
+                s.scheme_dark = dark;
+            },
+            .visibility => {
+                const v = ident orelse return false;
+                s.visible = if (std.mem.eql(u8, v, "visible")) true else if (std.mem.eql(u8, v, "hidden") or std.mem.eql(u8, v, "collapse")) false else return false;
+            },
+            .display => s.display = !std.mem.eql(u8, ident orelse "inline", "none"),
+            .overflow => {
+                const v = ident orelse return false;
+                s.overflow = if (std.mem.eql(u8, v, "visible") or std.mem.eql(u8, v, "auto")) .visible else if (std.mem.eql(u8, v, "hidden") or std.mem.eql(u8, v, "scroll") or std.mem.eql(u8, v, "clip")) .hidden else return false;
+            },
+            .font_family => s.font_family = try fontFamilies(self.arena, t) orelse return false,
+            .font_size => s.font_size = fontSize(t, parent.font_size) orelse return false,
+            .font_weight => s.font_weight = fontWeight(t, parent.font_weight) orelse return false,
+            .font_style => s.font_style = fontStyle(t) orelse return false,
+            .font => return self.fontShorthand(s, parent, t),
+            .text_anchor => {
+                const v = ident orelse return false;
+                s.text_anchor = std.meta.stringToEnum(@TypeOf(s.text_anchor), v) orelse return false;
+            },
+            .letter_spacing => s.letter_spacing = spacing(t, s.font_size) orelse return false,
+            .word_spacing => s.word_spacing = spacing(t, s.font_size) orelse return false,
+            .paint_order => s.paint_order = paintOrder(t) orelse return false,
+            .marker_start => s.marker_start = markerRef(t) orelse return false,
+            .marker_mid => s.marker_mid = markerRef(t) orelse return false,
+            .marker_end => s.marker_end = markerRef(t) orelse return false,
+            .marker => {
+                const r = markerRef(t) orelse return false;
+                s.marker_start = r;
+                s.marker_mid = r;
+                s.marker_end = r;
+            },
+            .dominant_baseline => s.dominant_baseline = baseline(ident orelse return false) orelse return false,
+            .alignment_baseline => s.alignment_baseline = baseline(ident orelse return false) orelse return false,
+            .baseline_shift => s.baseline_shift = if (ident) |v| (if (std.mem.eql(u8, v, "sub")) .sub else if (std.mem.eql(u8, v, "super")) .super else if (std.mem.eql(u8, v, "baseline")) .baseline else return false) else .{ .length = css.values.parseLength(t) orelse return false },
+            .white_space => {
+                const v = ident orelse return false;
+                s.preserve_space = std.mem.eql(u8, v, "pre") or std.mem.eql(u8, v, "pre-wrap") or std.mem.eql(u8, v, "break-spaces");
+            },
+            .writing_mode => {
+                const v = ident orelse return false;
+                s.vertical = std.mem.startsWith(u8, v, "vertical") or std.mem.startsWith(u8, v, "tb");
+            },
+            .direction => s.rtl = std.mem.eql(u8, ident orelse return false, "rtl"),
+            .shape_rendering => s.crisp_edges = std.mem.eql(u8, ident orelse return false, "crispEdges"),
+            .clip_path => s.clip_path = if (ident != null and std.mem.eql(u8, ident.?, "none")) null else (urlRef(t) orelse {
+                self.reportOnce(.unsupported, loc, "clip-path-shape", "clip-path shapes are not supported; drawn unclipped", .{});
+                return true;
+            }),
+            .mask => s.mask = if (ident != null and std.mem.eql(u8, ident.?, "none")) null else (urlRef(t) orelse {
+                self.reportOnce(.unsupported, loc, "mask-image", "mask images are not supported; drawn unmasked", .{});
+                return true;
+            }),
+            .filter => s.filter = !(ident != null and std.mem.eql(u8, ident.?, "none")),
+            .stop_color => s.stop_color = css.values.parseColor(t, s.scheme) orelse return false,
+            .flood_color, .lighting_color => _ = css.values.parseColor(t, s.scheme) orelse return false,
+            .vector_effect => {
+                const v = ident orelse return false;
+                s.non_scaling_stroke = std.mem.eql(u8, v, "non-scaling-stroke");
+            },
+            .transform => s.transform = if (ident != null and std.mem.eql(u8, ident.?, "none")) null else cssTransform(t) orelse return false,
+            .mix_blend_mode => if (!std.mem.eql(u8, ident orelse return false, "normal")) {
+                self.reportOnce(.unsupported, loc, "mix-blend-mode", "mix-blend-mode is not supported yet; drawn with normal blending", .{});
+            },
+            .transform_origin => s.transform_origin = transformOrigin(t) orelse return false,
+            .text_decoration => if (!std.mem.eql(u8, ident orelse "x", "none")) {
+                self.reportOnce(.unsupported, loc, "text-decoration", "text-decoration is not supported yet; ignored", .{});
+            },
+            .clip => self.reportOnce(.unsupported, loc, "clip", "the 'clip' property is not supported; ignored", .{}),
+            // Accepted, no effect on a static render (or handled elsewhere).
+            .image_rendering => {
+                const v = ident orelse return false;
+                s.pixelated = std.mem.eql(u8, v, "pixelated") or std.mem.eql(u8, v, "optimizeSpeed") or std.mem.eql(u8, v, "crisp-edges") or std.mem.eql(u8, v, "optimize-contrast");
+            },
+            .font_stretch, .font_variant, .font_kerning, .text_rendering, .color_interpolation, .color_interpolation_filters, .isolation, .unicode_bidi, .mask_type => {},
+        }
+        return true;
+    }
+
+    fn paint(self: *Styler, t: []const Token, scheme: css.ColorScheme, loc: diag.Location) !?Paint {
+        var it = css.values.nonWs(t);
+        const first = it.peek() orelse return null;
+        if (first.isIdent("none") and t.len == 1) return .none;
+        if (first.isIdent("context-fill") or first.isIdent("context-stroke")) {
+            self.reportOnce(.unsupported, loc, "context-paint", "context-fill/context-stroke are not supported; drawn as none", .{});
+            return .none;
+        }
+        if (first.kind == .url or first.isFunction("url")) {
+            const id = urlRef(t[0..urlEnd(t)]) orelse return null;
+            const rest = css.parser.trimWs(t[urlEnd(t)..]);
+            var fallback: ?PaintFallback = null;
+            if (rest.len > 0) {
+                if (css.values.parseIdent(rest)) |kw| {
+                    if (std.mem.eql(u8, kw, "none")) fallback = .none;
+                }
+                if (fallback == null) fallback = .{ .color = css.values.parseColor(rest, scheme) orelse return null };
+            }
+            return .{ .url = .{ .id = id, .fallback = fallback } };
+        }
+        return .{ .color = css.values.parseColor(t, scheme) orelse return null };
+    }
+
+    fn fontShorthand(self: *Styler, s: *Style, parent: *const Style, t: []const Token) !bool {
+        // [style] [variant] [weight] [stretch] size[/line-height] family
+        var i: usize = 0;
+        const toks = css.parser.trimWs(t);
+        var style: font.Style = .normal;
+        var weight: u16 = 400;
+        while (i < toks.len) : (i += 1) {
+            const x = toks[i];
+            if (x.kind == .whitespace) continue;
+            if (x.kind == .ident) {
+                if (fontStyle(toks[i .. i + 1])) |fs| {
+                    style = fs;
+                    continue;
+                }
+                if (x.isIdent("normal") or x.isIdent("small-caps")) continue;
+                if (fontWeight(toks[i .. i + 1], parent.font_weight)) |w| {
+                    weight = w;
+                    continue;
+                }
+                if (fontSize(toks[i .. i + 1], parent.font_size) == null) return false;
+            }
+            if (x.kind == .number and x.number >= 1 and x.number <= 1000) {
+                weight = @intFromFloat(x.number);
+                continue;
+            }
+            break;
+        }
+        if (i >= toks.len) return false;
+        const size = fontSize(toks[i .. i + 1], parent.font_size) orelse return false;
+        i += 1;
+        // Skip /line-height.
+        while (i < toks.len and toks[i].kind == .whitespace) i += 1;
+        if (i < toks.len and toks[i].isDelim('/')) {
+            i += 1;
+            while (i < toks.len and toks[i].kind == .whitespace) i += 1;
+            i += 1;
+        }
+        const fams = try fontFamilies(self.arena, toks[i..]) orelse return false;
+        s.font_style = style;
+        s.font_weight = weight;
+        s.font_size = size;
+        s.font_family = fams;
+        return true;
+    }
+};
+
+fn cssName(p: Property) []const u8 {
+    return switch (p) {
+        inline else => |tag| comptime blk: {
+            const n = @tagName(tag);
+            var buf: [n.len]u8 = undefined;
+            for (n, 0..) |c, i| buf[i] = if (c == '_') '-' else c;
+            const final = buf;
+            break :blk &final;
+        },
+    };
+}
+
+/// The Style field a property sets (for inherit/initial), or "" for properties without one.
+fn styleField(comptime p: Property) []const u8 {
+    return switch (p) {
+        .transform_origin => "transform_origin",
+        .fill, .fill_opacity, .fill_rule, .stroke, .stroke_width, .stroke_opacity, .stroke_linecap, .stroke_linejoin, .stroke_miterlimit, .stroke_dasharray, .stroke_dashoffset, .color, .font_family, .font_size, .font_weight, .font_style, .text_anchor, .letter_spacing, .word_spacing, .paint_order, .clip_rule, .marker_start, .marker_mid, .marker_end, .dominant_baseline, .opacity, .overflow, .clip_path, .mask, .filter, .stop_color, .stop_opacity, .baseline_shift, .alignment_baseline, .transform => @tagName(p),
+        .visibility => "visible",
+        .display => "display",
+        .white_space => "preserve_space",
+        .vector_effect => "non_scaling_stroke",
+        .writing_mode => "vertical",
+        .direction => "rtl",
+        .shape_rendering => "crisp_edges",
+        .image_rendering => "pixelated",
+        else => "",
+    };
+}
+
+/// CSS properties that don't affect a static SVG render: not reported.
+const ignorable = std.StaticStringMap(void).initComptime(.{
+    .{ "cursor", {} },                 .{ "pointer-events", {} },          .{ "user-select", {} },           .{ "-webkit-user-select", {} },
+    .{ "-moz-user-select", {} },       .{ "-ms-user-select", {} },         .{ "transition", {} },            .{ "animation", {} },
+    .{ "line-height", {} },            .{ "box-sizing", {} },              .{ "will-change", {} },           .{ "touch-action", {} },
+    .{ "speak", {} },                  .{ "enable-background", {} },       .{ "content", {} },               .{ "outline", {} },
+    .{ "-webkit-font-smoothing", {} }, .{ "-moz-osx-font-smoothing", {} }, .{ "font-feature-settings", {} }, .{ "font-variant-ligatures", {} },
+    .{ "font-variant-numeric", {} },   .{ "font-optical-sizing", {} },     .{ "text-align", {} },            .{ "vertical-align", {} },
+    .{ "background", {} },             .{ "background-color", {} },        .{ "border", {} },                .{ "margin", {} },
+    .{ "padding", {} },                .{ "width", {} },                   .{ "height", {} },                .{ "position", {} },
+    .{ "z-index", {} },                .{ "max-width", {} },               .{ "text-shadow", {} },           .{ "box-shadow", {} },
+    .{ "white-space-collapse", {} },
+});
+
+fn opacityValue(t: []const Token) ?f32 {
+    var it = css.values.nonWs(t);
+    const x = it.next() orelse return null;
+    if (!it.done()) return null;
+    const v: f32 = switch (x.kind) {
+        .number => @floatCast(x.number),
+        .percentage => @as(f32, @floatCast(x.number)) / 100,
+        else => return null,
+    };
+    return std.math.clamp(v, 0, 1);
+}
+
+fn fillRule(ident: ?[]const u8) ?draw.FillRule {
+    const v = ident orelse return null;
+    if (std.mem.eql(u8, v, "nonzero")) return .nonzero;
+    if (std.mem.eql(u8, v, "evenodd")) return .evenodd;
+    return null;
+}
+
+fn dashArray(arena: std.mem.Allocator, t: []const Token) !??[]const Length {
+    if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "none")) @as(?[]const Length, null) else null;
+    var out: std.ArrayList(Length) = .empty;
+    var it = css.values.nonWs(t);
+    var expect_value = true;
+    while (it.next()) |x| {
+        if (x.kind == .comma) {
+            if (expect_value) return null;
+            expect_value = true;
+            continue;
+        }
+        const l = css.values.lengthOf(x) orelse return null;
+        if (l.value < 0) return null;
+        try out.append(arena, l);
+        expect_value = false;
+    }
+    if (out.items.len == 0) return null;
+    return @as(?[]const Length, out.items);
+}
+
+fn fontFamilies(arena: std.mem.Allocator, t: []const Token) !?[]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var cur: std.ArrayList(u8) = .empty;
+    for (t) |x| switch (x.kind) {
+        .comma => {
+            if (cur.items.len > 0) try out.append(arena, try arena.dupe(u8, std.mem.trim(u8, cur.items, " ")));
+            cur = .empty;
+        },
+        .string => try cur.appendSlice(arena, x.text),
+        .ident => {
+            if (cur.items.len > 0) try cur.append(arena, ' ');
+            try cur.appendSlice(arena, x.text);
+        },
+        .whitespace => {},
+        else => return null,
+    };
+    if (cur.items.len > 0) try out.append(arena, try arena.dupe(u8, std.mem.trim(u8, cur.items, " ")));
+    if (out.items.len == 0) return null;
+    return out.items;
+}
+
+/// Computed font-size in px.
+fn fontSize(t: []const Token, parent: f32) ?f32 {
+    if (css.values.parseIdent(t)) |v| {
+        const map = std.StaticStringMap(f32).initComptime(.{
+            .{ "xx-small", 9 }, .{ "x-small", 10 },  .{ "small", 13 },     .{ "medium", 16 }, .{ "large", 18 },
+            .{ "x-large", 24 }, .{ "xx-large", 32 }, .{ "xxx-large", 48 },
+        });
+        if (map.get(v)) |px| return px;
+        if (std.mem.eql(u8, v, "larger")) return parent * 1.2;
+        if (std.mem.eql(u8, v, "smaller")) return parent / 1.2;
+        return null;
+    }
+    const l = css.values.parseLength(t) orelse return null;
+    if (l.value < 0) return null;
+    return absoluteLength(l, parent, 16) orelse switch (l.unit) {
+        .percent => parent * l.value / 100,
+        else => null,
+    };
+}
+
+/// A length that doesn't depend on the viewport: px, physical units, em/ex/rem/ch.
+pub fn absoluteLength(l: Length, font_size: f32, root_font_size: f32) ?f32 {
+    return switch (l.unit) {
+        .none, .px => l.value,
+        .pt => l.value * 4.0 / 3.0,
+        .pc => l.value * 16,
+        .in => l.value * 96,
+        .cm => l.value * 96 / 2.54,
+        .mm => l.value * 96 / 25.4,
+        .q => l.value * 96 / 101.6,
+        .em => l.value * font_size,
+        .ex => l.value * font_size / 2,
+        .ch => l.value * font_size / 2,
+        .rem => l.value * root_font_size,
+        else => null,
+    };
+}
+
+fn fontWeight(t: []const Token, parent: u16) ?u16 {
+    if (css.values.parseIdent(t)) |v| {
+        if (std.mem.eql(u8, v, "normal")) return 400;
+        if (std.mem.eql(u8, v, "bold")) return 700;
+        if (std.mem.eql(u8, v, "bolder")) return if (parent < 350) 400 else if (parent < 550) 700 else 900;
+        if (std.mem.eql(u8, v, "lighter")) return if (parent < 550) 100 else if (parent < 750) 400 else 700;
+        return null;
+    }
+    const n = css.values.parseNumber(t) orelse return null;
+    if (n < 1 or n > 1000) return null;
+    return @intFromFloat(n);
+}
+
+fn fontStyle(t: []const Token) ?font.Style {
+    var it = css.values.nonWs(t);
+    const x = it.next() orelse return null;
+    if (x.isIdent("normal")) return if (it.done()) .normal else null;
+    if (x.isIdent("italic")) return if (it.done()) .italic else null;
+    if (x.isIdent("oblique")) return .oblique;
+    return null;
+}
+
+fn spacing(t: []const Token, font_size: f32) ?f32 {
+    if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "normal")) 0 else null;
+    const l = css.values.parseLength(t) orelse return null;
+    return absoluteLength(l, font_size, 16);
+}
+
+fn paintOrder(t: []const Token) ?[3]PaintOrderItem {
+    var order: [3]PaintOrderItem = undefined;
+    var n: usize = 0;
+    var it = css.values.nonWs(t);
+    while (it.next()) |x| {
+        if (x.isIdent("normal") and n == 0 and it.done()) return .{ .fill, .stroke, .markers };
+        const item: PaintOrderItem = if (x.isIdent("fill")) .fill else if (x.isIdent("stroke")) .stroke else if (x.isIdent("markers")) .markers else return null;
+        if (std.mem.indexOfScalar(PaintOrderItem, order[0..n], item) != null) return null;
+        order[n] = item;
+        n += 1;
+        if (n > 3) return null;
+    }
+    if (n == 0) return null;
+    // Missing items follow in their default order.
+    for ([_]PaintOrderItem{ .fill, .stroke, .markers }) |item| {
+        if (std.mem.indexOfScalar(PaintOrderItem, order[0..n], item) == null) {
+            order[n] = item;
+            n += 1;
+        }
+    }
+    return order;
+}
+
+fn baseline(v: []const u8) ?Baseline {
+    const map = std.StaticStringMap(Baseline).initComptime(.{
+        .{ "auto", .auto },                 .{ "alphabetic", .alphabetic },       .{ "baseline", .alphabetic },
+        .{ "ideographic", .ideographic },   .{ "middle", .middle },               .{ "central", .central },
+        .{ "mathematical", .mathematical }, .{ "hanging", .hanging },             .{ "text-bottom", .text_bottom },
+        .{ "text-top", .text_top },         .{ "text-after-edge", .text_bottom }, .{ "text-before-edge", .text_top },
+        .{ "after-edge", .text_bottom },    .{ "before-edge", .text_top },        .{ "use-script", .auto },
+        .{ "no-change", .auto },            .{ "reset-size", .auto },
+    });
+    return map.get(v);
+}
+
+fn urlEnd(t: []const Token) usize {
+    var i: usize = 0;
+    while (i < t.len and t[i].kind == .whitespace) i += 1;
+    if (i >= t.len) return t.len;
+    if (t[i].kind == .url) return i + 1;
+    if (t[i].kind == .function) return (css.values.closeOf(t, i) orelse t.len - 1) + 1;
+    return t.len;
+}
+
+/// url(#id) or url("#id"): the id.
+pub fn urlRef(t: []const Token) ?[]const u8 {
+    var it = css.values.nonWs(t);
+    const x = it.next() orelse return null;
+    if (x.kind == .url) {
+        if (!it.done()) return null;
+        return attrs.parseIri(x.text);
+    }
+    if (x.isFunction("url")) {
+        const s = it.next() orelse return null;
+        if (s.kind != .string) return null;
+        const close = it.next() orelse return null;
+        if (close.kind != .rparen or !it.done()) return null;
+        return attrs.parseIri(s.text);
+    }
+    return null;
+}
+
+fn markerRef(t: []const Token) ?(?[]const u8) {
+    if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "none")) @as(?[]const u8, null) else null;
+    return @as(?[]const u8, urlRef(t) orelse return null);
+}
+
+/// `transform-origin`: one or two of keywords, lengths, percentages (a third, z, is ignored).
+fn transformOrigin(t: []const Token) ?[2]Length {
+    var vals: [3]Token = undefined;
+    var n: usize = 0;
+    var it = css.values.nonWs(t);
+    while (it.next()) |v| {
+        if (n == 3) return null;
+        vals[n] = v;
+        n += 1;
+    }
+    if (n == 0) return null;
+    const pct = struct {
+        fn f(v: f32) Length {
+            return .{ .value = v, .unit = .percent };
+        }
+    }.f;
+    var x: Length = pct(50);
+    var y: Length = pct(50);
+    var x_set = false;
+    for (vals[0..@min(n, 2)], 0..) |v, i| {
+        if (v.kind == .ident) {
+            if (v.isIdent("left")) {
+                x = pct(0);
+                x_set = true;
+            } else if (v.isIdent("right")) {
+                x = pct(100);
+                x_set = true;
+            } else if (v.isIdent("top")) {
+                y = pct(0);
+            } else if (v.isIdent("bottom")) {
+                y = pct(100);
+            } else if (!v.isIdent("center")) return null;
+            continue;
+        }
+        const l = css.values.lengthOf(v) orelse return null;
+        if (i == 0 and !x_set) {
+            x = l;
+            x_set = true;
+        } else y = l;
+    }
+    return .{ x, y };
+}
+
+/// The CSS transform property: functions with units (translate(10px), rotate(45deg)...).
+fn cssTransform(t: []const Token) ?draw.Matrix {
+    var m: draw.Matrix = .identity;
+    var i: usize = 0;
+    while (i < t.len) {
+        if (t[i].kind == .whitespace) {
+            i += 1;
+            continue;
+        }
+        if (t[i].kind != .function) return null;
+        const close = css.values.closeOf(t, i) orelse return null;
+        var args: [6]f32 = undefined;
+        var n: usize = 0;
+        var it = css.values.nonWs(t[i + 1 .. close]);
+        while (it.next()) |x| {
+            if (x.kind == .comma) continue;
+            if (n == 6) return null;
+            const v: f32 = @floatCast(x.number);
+            args[n] = switch (x.kind) {
+                .number => v,
+                .dimension => blk: {
+                    if (std.ascii.eqlIgnoreCase(x.text, "px")) break :blk v;
+                    if (std.ascii.eqlIgnoreCase(x.text, "deg")) break :blk v;
+                    if (std.ascii.eqlIgnoreCase(x.text, "rad")) break :blk std.math.radiansToDegrees(v);
+                    if (std.ascii.eqlIgnoreCase(x.text, "turn")) break :blk v * 360;
+                    if (std.ascii.eqlIgnoreCase(x.text, "grad")) break :blk v * 0.9;
+                    return null;
+                },
+                else => return null,
+            };
+            n += 1;
+        }
+        const name = t[i].text;
+        const f: draw.Matrix = if (std.ascii.eqlIgnoreCase(name, "translate") and (n == 1 or n == 2)) draw.Matrix.translate(args[0], if (n == 2) args[1] else 0) else if (std.ascii.eqlIgnoreCase(name, "translatex") and n == 1) draw.Matrix.translate(args[0], 0) else if (std.ascii.eqlIgnoreCase(name, "translatey") and n == 1) draw.Matrix.translate(0, args[0]) else if (std.ascii.eqlIgnoreCase(name, "scale") and (n == 1 or n == 2)) draw.Matrix.scale(args[0], if (n == 2) args[1] else args[0]) else if (std.ascii.eqlIgnoreCase(name, "scalex") and n == 1) draw.Matrix.scale(args[0], 1) else if (std.ascii.eqlIgnoreCase(name, "scaley") and n == 1) draw.Matrix.scale(1, args[0]) else if (std.ascii.eqlIgnoreCase(name, "rotate") and n == 1) draw.Matrix.rotate(args[0]) else if (std.ascii.eqlIgnoreCase(name, "skewx") and n == 1) draw.Matrix.skewX(args[0]) else if (std.ascii.eqlIgnoreCase(name, "skewy") and n == 1) draw.Matrix.skewY(args[0]) else if (std.ascii.eqlIgnoreCase(name, "matrix") and n == 6) .{ .a = args[0], .b = args[1], .c = args[2], .d = args[3], .e = args[4], .f = args[5] } else return null;
+        m = m.pre(f);
+        i = close + 1;
+    }
+    return m;
+}

@@ -1,0 +1,147 @@
+# qwire
+
+A static-SVG renderer and (later) a LaTeX-math typesetter for Windows 10+, in Zig, drawing
+with Direct2D and DirectWrite. Two libraries that share their foundations, each usable on its
+own. The command-line tool is for testing and debugging; apps use the libraries.
+
+Requirements and design: [docs/graphics-repository.md](docs/graphics-repository.md),
+[docs/svg-library-requirements.md](docs/svg-library-requirements.md),
+[docs/math-library-requirements.md](docs/math-library-requirements.md),
+[docs/principles.md](docs/principles.md), [docs/fonts.md](docs/fonts.md).
+
+## Using the libraries
+
+```zig
+// build.zig
+const qwire = b.dependency("qwire", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("svg", qwire.module("svg"));
+```
+
+```zig
+const svg = @import("svg");
+
+var ctx = try svg.Context.init(gpa, .{ .dwrite = my_dwrite_factory }); // fonts, caches
+defer ctx.deinit();
+var diags: svg.Diagnostics = .init(gpa);
+defer diags.deinit();
+
+var doc = try svg.Document.parse(gpa, bytes, .{ .diagnostics = &diags });
+defer doc.deinit();
+const size = doc.intrinsicSize(); // CSS px
+
+var drawing = try doc.build(gpa, &ctx, .{
+    .theme = .{ .color_scheme = .dark, .current_color = text_color, .variables = &.{.{ .name = "accent", .value = "#4493f8" }} },
+    .resolver = my_resolver, // optional: how <image href="file.png"> is loaded
+    .diagnostics = &diags,
+});
+defer drawing.deinit();
+try drawing.draw(device_context, transform); // any ID2D1DeviceContext, any transform
+```
+
+Parse, build and draw are separate: re-theming or resizing rebuilds without re-parsing, and a
+`Drawing` draws at any zoom without rebuilding. Every fallback the library takes is in
+`diags` with its source location. COM must be initialised on the thread for `<image>`
+(WIC); everything else needs nothing beyond the system DLLs.
+
+## Modules
+
+| Module | Contents |
+|---|---|
+| `win` | Hand-written COM bindings: Direct2D 1.1, Direct3D 11 (WARP device only), DirectWrite, WIC, XmlLite |
+| `diag` | `Diagnostics`: problems with kind, location, message and the fallback taken |
+| `css` | Tokenizer, stylesheet parser, selectors and specificity, cascade, `@media`, colours (incl. `light-dark()`), lengths, custom properties and `var()` |
+| `font` | DirectWrite family lookup, generic families, per-character fallback (reported), glyph metrics and outlines |
+| `draw` | `Drawing` (plain data), its Direct2D player (device-independent resources cached), WARP rendering to pixels |
+| `svg` | XML → document → cascade → `Drawing` |
+| `math` | Placeholder: reports "not implemented" until the RichEdit spike decides its design |
+
+## Tool
+
+```powershell
+zig build                                   # builds zig-out/bin/qwire.exe
+zig build run -- svg in.svg out.png --width 800 --dark
+zig build unit                              # unit tests of every module
+zig build test                              # unit tests + approved-baseline regression
+```
+
+### Test corpus and review
+
+- `tests/svg/own/` holds our own SVGs, each rendered light and dark. The textbook diagrams are
+  in `tests/svg/own/diagrams/`. They follow light and dark mode through `light-dark()`. The
+  conversion was made with `scripts/theme-diagrams.py`; run it with `--table` to see the
+  palette mapping. resvg can't render that theming, so those files are compared only with
+  Edge.
+- resvg's suite (1,780 SVGs with reference PNGs) is read where it is, not copied. Point
+  `tests/local.json` at it (this file is machine-specific and not committed):
+
+  ```json
+  {
+    "resvg_suite": "D:/tmp/qwire/resvg-0.50.0/crates/resvg/tests/tests",
+    "resvg_exe": "D:/tmp/qwire/resvg.exe",
+    "edge": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+  }
+  ```
+
+Workflow:
+
+1. `zig build run -- refs` captures references for `tests/svg/own` with headless Edge (light
+   and dark) and resvg, into `tests/svg/references/` (not committed; regenerate any time).
+2. `zig build run -- run` renders everything, compares with approved baselines and references,
+   and writes `zig-out/review/index.html`. Open it in a browser.
+3. On the page, mark each test **Correct**, **Wrong** (with a note) or **Reference wrong**.
+   The page explains its images and numbers in a legend at the top. You can filter in these
+   ways:
+   - by suite (own, or the resvg suite), status, and id;
+   - by view: **questionable** shows errors, regressions, tests with no reference, and tests
+     far from their reference; **unexplained** shows the questionable ones that no
+     unsupported feature, approximation or missing font accounts for;
+   - by how far a render is from its reference. You can also bulk-mark what's shown.
+
+   Choices are kept in the browser while you work. **Download decisions.json** when done.
+4. `zig build run -- approve path\to\decisions.json` copies approved renders to
+   `tests/svg/baselines/` and records Wrong/Reference-wrong notes in `tests/svg/status.json`.
+   A render that changed since you reviewed it is refused. Commit both.
+5. From then on, `zig build test` fails if any approved baseline changes
+   (`qwire run --check`).
+
+Options: `--filter TEXT`, `--own`, `--resvg [DIR]`, `--limit N`.
+
+## Status
+
+**Milestone 1 (shared skeleton): done.** Bindings, diagnostics, `Drawing` + player + WARP,
+CLI, runner, review page, approval.
+
+**Milestone 2 (`css`): done** for what SVG needs: selectors (type, class, id, attribute,
+combinators, `:first-child`, `:last-child`, `:nth-child()`, `:not()`...), specificity,
+`!important`, `@media` (`prefers-color-scheme`, width/height, range syntax), `var()` with
+fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`).
+
+**Milestone 3 (SVG), tier 1 so far:**
+
+| Area | Done | Not yet (reported when met) |
+|---|---|---|
+| Structure | `svg` (nested), `g`, `defs`, `use`, `symbol`, `switch`, `systemLanguage`, `a`, viewBox, preserveAspectRatio, `transform` (attribute and CSS), `transform-origin`, `display`, `visibility`, `overflow` clipping, cycle and expansion limits | `image` holding SVG |
+| Shapes and paint | all shapes, full path grammar with error recovery, fill/stroke, opacities, rules, caps, joins, miter limit, dashes, zero-length caps, `paint-order`, `vector-effect`, linear and radial gradients (units, transforms, spread, `href` chains), markers (auto orientation, units, viewBox), clip paths (units, nested, text), group opacity, `<image>` (data URIs, files through the host resolver, `image-rendering`) | masks, patterns, filters, blend modes, `context-fill`/`context-stroke`, radial `fr` (drawn as 0), focal points outside the circle (moved onto it) |
+| Text | `text`/`tspan`, white space as browsers handle it, x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, per-character fallback with a diagnostic for each substitution, stroked text and halos via outlines, text in clip paths | shaping (kerning, ligatures, complex scripts, bidi), `textPath`, `textLength`, vertical text, decoration |
+| Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
+
+Against resvg's references (300 px), 865 of 1,782 tests are within 1% of pixels, and 1,228
+within 5%. Most of the rest are filters (tier 2), masks, patterns, and text. resvg's text
+references use the Noto fonts from its `tests/fonts`, which aren't installed here; installing
+them (per user) would make the text tests comparable. Some references follow SVG 1.1 or
+resvg's own choices where browsers differ, such as `rgba(0, 127, 0, 50%)` drawing black and a
+default size of 100×100. Those are for **Reference wrong** on the review page.
+
+**Milestone 4 (math):** not started; the RichEdit spike comes first (math requirements §3).
+
+## Decisions taken while setting up
+
+- Review decisions are saved from the page as `decisions.json` and applied with `qwire approve`
+  (no server).
+- resvg's suite is referenced in place via `tests/local.json` (not vendored); captured
+  references are not committed.
+- References come from headless Edge (Chromium) and `resvg.exe`. Edge's colour scheme is
+  pinned per render, because headless Edge otherwise follows the Windows theme.
+- The minimum Windows target is 10 1809. The interfaces used are Direct2D 1.1,
+  IDWriteFactory2 and D3D11 WARP, all available long before that build.
+- Licence: MIT.

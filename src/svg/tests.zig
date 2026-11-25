@@ -1,0 +1,269 @@
+//! End-to-end tests: parse → style → build → draw on WARP, checking pixels and diagnostics.
+
+const std = @import("std");
+const svg = @import("root.zig");
+const draw = @import("draw");
+const diag = @import("diag");
+const win = @import("win");
+const testing = std.testing;
+
+const Fixture = struct {
+    ctx: svg.Context,
+    renderer: draw.Renderer,
+    diags: diag.Diagnostics,
+
+    fn init() !Fixture {
+        // WIC (for <image>) needs COM on this thread, as hosts must do too.
+        _ = win.base.CoInitializeEx(null, win.base.COINIT_MULTITHREADED);
+        return .{
+            .ctx = try svg.Context.init(testing.allocator, .{}),
+            .renderer = try draw.Renderer.init(.{}),
+            .diags = .init(testing.allocator),
+        };
+    }
+    fn deinit(f: *Fixture) void {
+        f.diags.deinit();
+        f.renderer.deinit();
+        f.ctx.deinit();
+    }
+
+    fn render(f: *Fixture, src: []const u8, theme: svg.Theme) !svg.Pixmap {
+        var doc = try svg.Document.parse(testing.allocator, src, .{ .diagnostics = &f.diags });
+        defer doc.deinit();
+        return svg.renderToPixels(testing.allocator, &f.ctx, &f.renderer, &doc, .{ .theme = theme, .diagnostics = &f.diags });
+    }
+};
+
+/// Straight RGBA at (x, y) from premultiplied BGRA.
+fn px(p: svg.Pixmap, x: usize, y: usize) [4]u8 {
+    const i = (y * p.width + x) * 4;
+    const a = p.data[i + 3];
+    if (a == 0) return .{ 0, 0, 0, 0 };
+    const un = struct {
+        fn f(c: u8, al: u8) u8 {
+            return @intCast(@min(255, (@as(u32, c) * 255 + al / 2) / al));
+        }
+    }.f;
+    return .{ un(p.data[i + 2], a), un(p.data[i + 1], a), un(p.data[i], a), a };
+}
+
+fn expectColor(want: [4]u8, got: [4]u8) !void {
+    for (want, got) |w, g| {
+        if (@abs(@as(i32, w) - @as(i32, g)) > 3) {
+            std.debug.print("want {any}, got {any}\n", .{ want, got });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+const head = "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'>";
+
+test "fill, stroke, viewBox" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 10 10'><rect x='1' y='1' width='8' height='8' fill='red' stroke='blue' stroke-width='1'/></svg>", .{});
+    defer p.deinit(testing.allocator);
+    try testing.expectEqual(20, p.width);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 10, 10));
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 2, 10)); // stroke at x=1 (scaled ×2)
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 0, 0));
+}
+
+test "stylesheet, specificity, presentation attributes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<style>rect { fill: green } #a { fill: blue }</style>
+        \\<rect id='a' width='10' height='20' fill='red'/>
+        \\<rect x='10' width='10' height='20' fill='red' style='fill: yellow'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 5, 10));
+    try expectColor(.{ 255, 255, 0, 255 }, px(p, 15, 10));
+}
+
+test "theming: light-dark, prefers-color-scheme, currentColor, host variables" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const src = head ++
+        \\<style>@media (prefers-color-scheme: dark) { .m { fill: white } }</style>
+        \\<g style='color-scheme: light dark'>
+        \\  <rect width='5' height='20' fill='light-dark(red, lime)'/>
+        \\</g>
+        \\<rect x='5' width='5' height='20' fill='light-dark(red, lime)'/>
+        \\<rect class='m' x='10' width='5' height='20' fill='black'/>
+        \\<rect x='15' width='5' height='10' fill='currentColor'/>
+        \\<rect x='15' y='10' width='5' height='10' fill='var(--accent, black)'/>
+        \\</svg>
+    ;
+    const theme: svg.Theme = .{
+        .color_scheme = .dark,
+        .current_color = .{ .r = 0, .g = 0, .b = 1 },
+        .variables = &.{.{ .name = "accent", .value = "#ff00ff" }},
+    };
+    var p = try f.render(src, theme);
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 2, 10)); // color-scheme allows dark
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 7, 10)); // no color-scheme: light value
+    try expectColor(.{ 255, 255, 255, 255 }, px(p, 12, 10));
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 17, 5));
+    try expectColor(.{ 255, 0, 255, 255 }, px(p, 17, 15));
+
+    var q = try f.render(src, .{});
+    defer q.deinit(testing.allocator);
+    try expectColor(.{ 255, 0, 0, 255 }, px(q, 2, 10));
+    try expectColor(.{ 0, 0, 0, 255 }, px(q, 12, 10));
+}
+
+test "use, symbol, inheritance into the instance" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<defs><rect id='r' width='10' height='10'/><symbol id='s' viewBox='0 0 1 1'><rect width='1' height='1' fill='blue'/></symbol></defs>
+        \\<use href='#r' fill='lime'/>
+        \\<use xlink:href='#s' x='10' y='10' width='10' height='10'/>
+        \\<use href='#missing'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 5, 5));
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 15, 15));
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 15, 5));
+    try testing.expect(f.diags.has(.reference));
+}
+
+test "use cycles are broken" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++ "<use id='a' href='#b'/><use id='b' href='#a'/><g id='g'><use href='#g'/></g></svg>", .{});
+    defer p.deinit(testing.allocator);
+    try testing.expect(f.diags.has(.reference));
+}
+
+test "linear gradient with objectBoundingBox, group opacity, clip path" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<linearGradient id='g'><stop offset='0' stop-color='black'/><stop offset='1' stop-color='white'/></linearGradient>
+        \\<clipPath id='c'><rect x='0' y='10' width='20' height='10'/></clipPath>
+        \\<rect width='20' height='10' fill='url(#g)'/>
+        \\<g opacity='0.5' clip-path='url(#c)'><rect width='20' height='20' fill='red'/></g>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    const left = px(p, 1, 5);
+    const right = px(p, 18, 5);
+    try testing.expect(left[0] < 40 and right[0] > 215);
+    try expectColor(.{ 255, 0, 0, 128 }, px(p, 10, 15)); // half-opaque red, clipped to the bottom
+}
+
+test "markers orient along the path" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<marker id='m' markerWidth='4' markerHeight='4' refX='0' refY='2' orient='auto' markerUnits='userSpaceOnUse'>
+        \\  <rect width='4' height='4' fill='blue'/></marker>
+        \\<path d='M2 10 L10 10 L10 18' stroke='none' marker-end='url(#m)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    // The end marker points down (90°): the rect extends below (10,18), centred on x=10.
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 10, 19));
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 13, 15));
+}
+
+test "text draws and font substitution is reported" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'>
+        \\<text x='2' y='16' font-family='Arial' font-size='16' fill='black'>A₁∠</text>
+        \\<text x='58' y='16' font-family='Not A Real Font, Arial' text-anchor='end' font-size='4'>x</text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    var ink: usize = 0;
+    var i: usize = 3;
+    while (i < p.data.len) : (i += 4) if (p.data[i] > 128) {
+        ink += 1;
+    };
+    try testing.expect(ink > 20);
+    try testing.expect(f.diags.has(.font_substitution)); // Arial has no ∠
+    try testing.expect(f.diags.has(.missing_font));
+}
+
+test "unsupported features are reported, not silent" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<filter id='f'><feGaussianBlur stdDeviation='2'/></filter>
+        \\<rect width='10' height='10' filter='url(#f)'/>
+        \\<foreignObject width='10' height='10'/>
+        \\<blink/>
+        \\<path d='M0 0 L 10 10 Q'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try testing.expect(f.diags.has(.unsupported));
+    try testing.expect(f.diags.has(.syntax));
+}
+
+test "intrinsic size" {
+    const Case = struct { src: []const u8, w: f32, h: f32 };
+    for ([_]Case{
+        .{ .src = "<svg xmlns='http://www.w3.org/2000/svg' width='2in' height='10'/>", .w = 192, .h = 10 },
+        .{ .src = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'/>", .w = 40, .h = 20 },
+        .{ .src = "<svg xmlns='http://www.w3.org/2000/svg' width='100' viewBox='0 0 40 20'/>", .w = 100, .h = 50 },
+        .{ .src = "<svg xmlns='http://www.w3.org/2000/svg'/>", .w = 300, .h = 150 },
+    }) |c| {
+        var doc = try svg.Document.parse(testing.allocator, c.src, .{});
+        defer doc.deinit();
+        const s = doc.intrinsicSize();
+        try testing.expectApproxEqAbs(c.w, s[0], 0.01);
+        try testing.expectApproxEqAbs(c.h, s[1], 0.01);
+    }
+}
+
+test "image from a data URI, with transform-origin" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    // A 2x2 PNG: red, green / blue, white.
+    var pixels = [_]u8{ 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255 };
+    const png = try f.ctx.wic.?.encodePng(gpa, .{ .width = 2, .height = 2, .data = &pixels });
+    defer gpa.free(png);
+    const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer gpa.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, png);
+    const src = try std.fmt.allocPrint(gpa, head ++
+        "<image width='20' height='20' style='image-rendering: pixelated' href='data:image/png;base64,{s}'/>" ++
+        "<rect width='10' height='10' fill='black' transform='rotate(180)' transform-origin='10 10'/></svg>", .{b64});
+    defer gpa.free(src);
+    var p = try f.render(src, .{});
+    defer p.deinit(gpa);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 5, 5)); // top-left red
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 5, 15)); // bottom-left blue
+    try expectColor(.{ 0, 0, 0, 255 }, px(p, 15, 15)); // rotated about (10,10) onto the white quadrant
+}
+
+test "gradient href: geometry only from the same kind; clipPath transform outside objectBoundingBox" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // y2 on the radial gradient must not make the linear one vertical; the clip's translate
+    // is in user units (10px), not bounding-box units.
+    var p = try f.render(head ++
+        \\<radialGradient id='r' y2='1' spreadMethod='pad'/>
+        \\<linearGradient id='l' href='#r'><stop offset='0' stop-color='black'/><stop offset='1' stop-color='white'/></linearGradient>
+        \\<rect width='20' height='10' fill='url(#l)'/>
+        \\<clipPath id='c' clipPathUnits='objectBoundingBox' transform='translate(10 0)'><rect width='0.5' height='1'/></clipPath>
+        \\<rect y='10' width='20' height='10' fill='blue' clip-path='url(#c)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    const top_left = px(p, 1, 2);
+    const bottom_left = px(p, 1, 8);
+    try testing.expect(top_left[0] < 40 and bottom_left[0] < 40); // horizontal: same colour down the left edge
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 5, 15));
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 15, 15));
+}

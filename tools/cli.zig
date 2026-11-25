@@ -1,0 +1,256 @@
+//! qwire: command-line tool for testing and debugging the libraries.
+//!
+//!   qwire svg in.svg out.png [--width N] [--height N] [--dark] [--color #rrggbb]
+//!                            [--background #rrggbb] [--var name=value]...
+//!   qwire math "\frac{a}{b}" out.png [--font "Cambria Math"] [--size 16]
+//!   qwire run [--check] [--filter TEXT] [--own] [--resvg [DIR]] [--limit N]
+//!   qwire approve decisions.json
+//!   qwire refs [--filter TEXT]
+
+const std = @import("std");
+const win = @import("win");
+const draw = @import("draw");
+const diag = @import("diag");
+const svg = @import("svg");
+const math = @import("math");
+const runner = @import("runner.zig");
+const FileResolver = @import("resolver.zig").FileResolver;
+const css = @import("css");
+
+const usage =
+    \\qwire: test and debug tool for the qwire SVG and math libraries
+    \\
+    \\Usage:
+    \\  qwire svg <in.svg> <out.png> [options]   render an SVG to PNG (WARP)
+    \\      --width N, --height N    output size in pixels (default: intrinsic size)
+    \\      --dark                   dark colour scheme (prefers-color-scheme, light-dark())
+    \\      --color #rrggbb          the host text colour (initial 'color' / currentColor)
+    \\      --background #rrggbb     background (default: transparent)
+    \\      --var name=value         a host custom property, e.g. --var accent=#4493f8
+    \\      --gpu                    render on the GPU instead of WARP
+    \\  qwire math <formula> <out.png> [--font NAME] [--size N]
+    \\  qwire run [--check] [--filter TEXT] [--own] [--resvg [DIR]] [--limit N]
+    \\      render the test corpus, compare with baselines and references, write
+    \\      zig-out/review/index.html; --check only checks approved baselines (exit 1 on regression)
+    \\  qwire approve <decisions.json>          apply decisions saved from the review page
+    \\  qwire refs [--filter TEXT]              capture reference renders (Edge, resvg) for tests/svg/own
+    \\
+    \\Machine-specific paths go in tests/local.json:
+    \\  { "resvg_suite": "D:/.../resvg/crates/resvg/tests/tests", "resvg_exe": "D:/.../resvg.exe",
+    \\    "edge": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" }
+    \\
+;
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var out_buf: [4096]u8 = undefined;
+    var out_w = std.Io.File.stdout().writer(io, &out_buf);
+    const out = &out_w.interface;
+    defer out.flush() catch {};
+
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
+        try out.writeAll(usage);
+        return if (args.len < 2) 1 else 0;
+    }
+    _ = win.base.CoInitializeEx(null, win.base.COINIT_MULTITHREADED);
+    defer win.base.CoUninitialize();
+
+    const cmd = args[1];
+    const rest = args[2..];
+    if (std.mem.eql(u8, cmd, "svg")) return svgCommand(gpa, io, arena, out, rest);
+    if (std.mem.eql(u8, cmd, "math")) return mathCommand(gpa, out, rest);
+    if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "approve") or std.mem.eql(u8, cmd, "refs")) {
+        return runnerCommand(gpa, io, arena, out, cmd, rest);
+    }
+    try out.print("unknown command '{s}'\n\n{s}", .{ cmd, usage });
+    return 1;
+}
+
+fn parseColor(s: []const u8) ?draw.Color {
+    const h = if (s.len > 0 and s[0] == '#') s[1..] else s;
+    const c = css.values.parseHex(h) orelse css.values.namedColor(s) orelse return null;
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+}
+
+fn svgCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !u8 {
+    var input: ?[]const u8 = null;
+    var output: ?[]const u8 = null;
+    var opts: svg.RenderOptions = .{};
+    var vars: std.ArrayList(svg.Theme.Variable) = .empty;
+    var gpu = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const needs = struct {
+            fn f(o: *std.Io.Writer, xs: []const [:0]const u8, k: *usize, name: []const u8) ?[]const u8 {
+                if (k.* + 1 >= xs.len) {
+                    o.print("{s} needs a value\n", .{name}) catch {};
+                    return null;
+                }
+                k.* += 1;
+                return xs[k.*];
+            }
+        }.f;
+        if (std.mem.eql(u8, a, "--dark")) {
+            opts.theme.color_scheme = .dark;
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            gpu = true;
+        } else if (std.mem.eql(u8, a, "--width") or std.mem.eql(u8, a, "--height")) {
+            const v = needs(out, args, &i, a) orelse return 2;
+            const n = std.fmt.parseInt(u32, v, 10) catch {
+                try out.print("{s}: not a number: {s}\n", .{ a, v });
+                return 2;
+            };
+            if (a[2] == 'w') opts.width = n else opts.height = n;
+        } else if (std.mem.eql(u8, a, "--color") or std.mem.eql(u8, a, "--background")) {
+            const v = needs(out, args, &i, a) orelse return 2;
+            const c = parseColor(v) orelse {
+                try out.print("{s}: not a colour: {s}\n", .{ a, v });
+                return 2;
+            };
+            if (a[2] == 'c') opts.theme.current_color = c else opts.background = c;
+        } else if (std.mem.eql(u8, a, "--var")) {
+            const v = needs(out, args, &i, a) orelse return 2;
+            const eq = std.mem.indexOfScalar(u8, v, '=') orelse {
+                try out.print("--var needs name=value\n", .{});
+                return 2;
+            };
+            try vars.append(arena, .{ .name = v[0..eq], .value = v[eq + 1 ..] });
+        } else if (input == null) {
+            input = a;
+        } else if (output == null) {
+            output = a;
+        } else {
+            try out.print("unexpected argument '{s}'\n", .{a});
+            return 2;
+        }
+    }
+    opts.theme.variables = vars.items;
+    const in_path = input orelse {
+        try out.writeAll("qwire svg: missing input file\n");
+        return 2;
+    };
+    const out_path = output orelse {
+        try out.writeAll("qwire svg: missing output file\n");
+        return 2;
+    };
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, in_path, gpa, .limited(64 << 20)) catch |e| {
+        try out.print("can't read {s}: {t}\n", .{ in_path, e });
+        return 1;
+    };
+    defer gpa.free(bytes);
+
+    var diags: diag.Diagnostics = .init(gpa);
+    defer diags.deinit();
+    defer diags.write(out, in_path) catch {};
+    opts.diagnostics = &diags;
+    var files = FileResolver.forFile(io, in_path);
+    opts.resolver = files.resolver();
+
+    var doc = svg.Document.parse(gpa, bytes, .{ .diagnostics = &diags }) catch |e| {
+        try out.print("{s}: not rendered: {t}\n", .{ in_path, e });
+        return 1;
+    };
+    defer doc.deinit();
+    var ctx = try svg.Context.init(gpa, .{});
+    defer ctx.deinit();
+    var renderer = try draw.Renderer.init(.{ .warp = !gpu });
+    defer renderer.deinit();
+    var timer = std.Io.Clock.awake.now(io);
+    var px = try svg.renderToPixels(gpa, &ctx, &renderer, &doc, opts);
+    defer px.deinit(gpa);
+    const ms = @as(f64, @floatFromInt(timer.untilNow(io, .awake).toNanoseconds())) / 1e6;
+    timer = undefined;
+    const wic = try win.wic.Factory.create();
+    defer win.release(wic);
+    const png = try wic.encodePng(gpa, px);
+    defer gpa.free(png);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = png }) catch |e| {
+        try out.print("can't write {s}: {t}\n", .{ out_path, e });
+        return 1;
+    };
+    try out.print("{s}: {d}x{d}, {d:.1} ms (build + draw), {d} diagnostics\n", .{ out_path, px.width, px.height, ms, diags.count() });
+    return 0;
+}
+
+fn mathCommand(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !u8 {
+    if (args.len < 2) {
+        try out.writeAll("qwire math: needs <formula> <out.png>\n");
+        return 2;
+    }
+    var diags: diag.Diagnostics = .init(gpa);
+    defer diags.deinit();
+    defer diags.write(out, "formula") catch {};
+    var f = math.typeset(gpa, args[0], .{ .diagnostics = &diags }) catch |e| {
+        try out.print("not typeset: {t}\n", .{e});
+        return 1;
+    };
+    f.deinit();
+    return 0;
+}
+
+fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, cmd: []const u8, args: []const [:0]const u8) !u8 {
+    var cfg: runner.Config = .{};
+    var explicit_suite = false;
+    var approve_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--check")) {
+            cfg.check = true;
+        } else if (std.mem.eql(u8, a, "--filter") and i + 1 < args.len) {
+            i += 1;
+            cfg.filter = args[i];
+        } else if (std.mem.eql(u8, a, "--limit") and i + 1 < args.len) {
+            i += 1;
+            cfg.limit = std.fmt.parseInt(usize, args[i], 10) catch null;
+        } else if (std.mem.eql(u8, a, "--own")) {
+            if (!explicit_suite) cfg.resvg = false;
+            explicit_suite = true;
+            cfg.own = true;
+        } else if (std.mem.eql(u8, a, "--resvg")) {
+            if (!explicit_suite) cfg.own = false;
+            explicit_suite = true;
+            cfg.resvg = true;
+            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                i += 1;
+                cfg.resvg_suite = args[i];
+            }
+        } else if (std.mem.eql(u8, cmd, "approve") and approve_path == null) {
+            approve_path = a;
+        } else {
+            try out.print("unexpected argument '{s}'\n", .{a});
+            return 2;
+        }
+    }
+    runner.loadLocalConfig(arena, io, &cfg);
+
+    var repo_buf: [1024]u8 = undefined;
+    const n = try std.Io.Dir.cwd().realPath(io, &repo_buf);
+    const repo_abs = try arena.dupe(u8, repo_buf[0..n]);
+    for (repo_abs) |*c| if (c.* == '\\') {
+        c.* = '/';
+    };
+
+    var ctx = try svg.Context.init(gpa, .{});
+    defer ctx.deinit();
+    var renderer = try draw.Renderer.init(.{});
+    defer renderer.deinit();
+    const wic = try win.wic.Factory.create();
+    defer win.release(wic);
+    var env: runner.Env = .{ .gpa = gpa, .arena = arena, .io = io, .out = out, .ctx = &ctx, .renderer = &renderer, .wic = wic, .repo_abs = repo_abs };
+    if (std.mem.eql(u8, cmd, "run")) return runner.run(&env, cfg);
+    if (std.mem.eql(u8, cmd, "refs")) return runner.captureReferences(&env, cfg);
+    const p = approve_path orelse {
+        try out.writeAll("qwire approve: needs the decisions.json path\n");
+        return 2;
+    };
+    return runner.approve(&env, p);
+}
+
+test {
+    _ = @import("compare.zig");
+}

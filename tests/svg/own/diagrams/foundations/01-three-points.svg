@@ -1,0 +1,27 @@
+<svg style="color-scheme: light dark" xmlns="http://www.w3.org/2000/svg" width="800" height="360" viewBox="0 0 800 360" role="img" aria-labelledby="title desc">
+  <title id="title">Three points determine three endpoint pairs</title>
+  <desc id="desc">Points A at upper left, B at upper right and C below are joined by segments AB, AC and BC. A side panel lists the pairs: A with B, A with C, B with C. Each segment is counted once; reversing its endpoint names does not make another segment. The diagram has no measurement scale.</desc>
+  <rect width="800" height="360" fill="light-dark(#ffffff, #0d1117)"/>
+  <g font-family="Cambria, Cambria Math, STIX Two Text, DejaVu Serif, serif" fill="light-dark(#172b4d, #d0d7de)">
+    <text x="28" y="38" font-size="24" font-weight="700">Choose two different endpoints</text>
+  </g>
+  <g stroke="light-dark(#172b4d, #d0d7de)" stroke-width="3" fill="none" stroke-linejoin="round">
+    <path d="M 108 102 L 390 102 L 252 285 Z"/>
+  </g>
+  <g fill="light-dark(#172b4d, #d0d7de)">
+    <circle cx="108" cy="102" r="5"/>
+    <circle cx="390" cy="102" r="5"/>
+    <circle cx="252" cy="285" r="5"/>
+  </g>
+  <g font-family="Cambria, Cambria Math, STIX Two Text, DejaVu Serif, serif" font-size="24" fill="light-dark(#172b4d, #d0d7de)" text-anchor="middle">
+    <text x="92" y="86">A</text><text x="405" y="86">B</text><text x="252" y="320">C</text>
+  </g>
+  <rect x="478" y="77" width="291" height="242" rx="12" fill="light-dark(#f3f6fa, #162436)" stroke="light-dark(#5b677a, #9da7b3)" stroke-width="1.5"/>
+  <g font-family="Cambria, Cambria Math, STIX Two Text, DejaVu Serif, serif" fill="light-dark(#172b4d, #d0d7de)">
+    <text x="501" y="112" font-size="21" font-weight="700">All the endpoint pairs</text>
+    <text x="501" y="157" font-size="23">A with B</text>
+    <text x="501" y="198" font-size="23">A with C</text>
+    <text x="501" y="239" font-size="23">B with C</text>
+    <text x="501" y="287" font-size="20" font-weight="700">3 different segments</text>
+  </g>
+</svg>

@@ -1,0 +1,233 @@
+//! The `Drawing`: what the SVG and math libraries produce. A flat list of commands in plain
+//! data (paths, paints, glyph runs, groups), inspectable and testable without Direct2D.
+//! `player.zig` plays it onto an ID2D1DeviceContext.
+
+const std = @import("std");
+const win = @import("win");
+const g = @import("geometry.zig");
+const player = @import("player.zig");
+
+pub const Point = g.Point;
+pub const Matrix = g.Matrix;
+pub const Rect = g.Rect;
+pub const Path = g.Path;
+pub const FillRule = g.FillRule;
+
+/// sRGB, straight (not premultiplied) alpha, 0..1.
+pub const Color = struct {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32 = 1,
+
+    pub const black: Color = .{ .r = 0, .g = 0, .b = 0 };
+    pub const white: Color = .{ .r = 1, .g = 1, .b = 1 };
+    pub const transparent: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+    pub fn rgb8(r: u8, gg: u8, b: u8) Color {
+        return .{ .r = @as(f32, @floatFromInt(r)) / 255, .g = @as(f32, @floatFromInt(gg)) / 255, .b = @as(f32, @floatFromInt(b)) / 255 };
+    }
+    pub fn withAlpha(c: Color, a: f32) Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a * a };
+    }
+};
+
+pub const Spread = enum(u8) { pad, reflect, repeat };
+
+pub const Stop = struct { offset: f32, color: Color };
+
+pub const Gradient = struct {
+    kind: Kind,
+    /// Linear: start and end. Radial: centre and focal point.
+    p1: Point,
+    p2: Point,
+    /// Radial: radius (in gradient space).
+    r: f32 = 0,
+    spread: Spread = .pad,
+    /// Gradient space to user space (gradientTransform, objectBoundingBox mapping).
+    transform: Matrix = .identity,
+    stops: []const Stop,
+
+    pub const Kind = enum(u8) { linear, radial };
+};
+
+pub const Paint = union(enum) {
+    solid: Color,
+    /// Index into `Drawing.gradients`.
+    gradient: u32,
+};
+
+pub const LineCap = enum(u8) { butt, round, square };
+pub const LineJoin = enum(u8) { miter, round, bevel };
+
+pub const Stroke = struct {
+    width: f32 = 1,
+    cap: LineCap = .butt,
+    join: LineJoin = .miter,
+    miter_limit: f32 = 4,
+    /// In user units (not multiples of the width, as Direct2D wants; the player converts).
+    dashes: []const f32 = &.{},
+    dash_offset: f32 = 0,
+    /// `vector-effect: non-scaling-stroke`: the width is in the drawing's outer coordinate
+    /// system, not affected by the command's transform.
+    non_scaling: bool = false,
+};
+
+pub const GlyphOffset = win.d2d.GlyphOffset;
+
+pub const GlyphRun = struct {
+    /// Index into `Drawing.faces`.
+    face: u32,
+    em_size: f32,
+    origin: Point,
+    glyphs: []const u16,
+    advances: []const f32,
+    /// Empty, or one per glyph.
+    offsets: []const GlyphOffset = &.{},
+};
+
+/// Decoded pixels: premultiplied BGRA, rows of `width * 4` bytes.
+pub const Image = struct {
+    width: u32,
+    height: u32,
+    pixels: []const u8,
+};
+
+/// A clip: the union of its items, intersected with `parent`'s clip if any (`clip-path` on a
+/// `<clipPath>`). Item paths keep their own fill rule (`clip-rule`).
+pub const Clip = struct {
+    items: []const ClipItem,
+    parent: ?u32 = null,
+};
+pub const ClipItem = struct {
+    /// Index into `Drawing.paths`.
+    path: u32,
+    /// Path coordinates to the coordinates of the group the clip is applied to.
+    transform: Matrix = .identity,
+};
+
+pub const Command = union(enum) {
+    fill: Fill,
+    stroke: StrokeCmd,
+    glyphs: Glyphs,
+    image: ImageCmd,
+    /// Starts a group composited as a whole: with opacity and/or a clip. Balanced by `pop`.
+    push: Group,
+    pop,
+
+    pub const Fill = struct { path: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
+    pub const StrokeCmd = struct { path: u32, paint: Paint, opacity: f32 = 1, stroke: u32, transform: Matrix = .identity };
+    pub const Glyphs = struct { run: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
+    pub const ImageCmd = struct {
+        /// Index into `Drawing.images`.
+        image: u32,
+        /// Where the whole image goes, in the command's coordinates.
+        dest: Rect,
+        opacity: f32 = 1,
+        /// Nearest-neighbour sampling (`image-rendering: pixelated`).
+        nearest: bool = false,
+        transform: Matrix = .identity,
+    };
+    pub const Group = struct {
+        opacity: f32 = 1,
+        /// Index into `Drawing.clips`.
+        clip: ?u32 = null,
+        /// The coordinate system the clip is in.
+        transform: Matrix = .identity,
+    };
+};
+
+pub const Drawing = struct {
+    arena: std.heap.ArenaAllocator,
+    /// The viewport the drawing was built for, in CSS px (DIPs).
+    width: f32 = 0,
+    height: f32 = 0,
+    commands: std.ArrayList(Command) = .empty,
+    paths: std.ArrayList(Path) = .empty,
+    strokes: std.ArrayList(Stroke) = .empty,
+    gradients: std.ArrayList(Gradient) = .empty,
+    clips: std.ArrayList(Clip) = .empty,
+    runs: std.ArrayList(GlyphRun) = .empty,
+    images: std.ArrayList(Image) = .empty,
+    /// IDWriteFontFace pointers, AddRef'd; released by deinit.
+    faces: std.ArrayList(*win.dwrite.FontFace) = .empty,
+    /// Device-independent Direct2D resources made by the player, reused across draws.
+    cache: player.Cache = .{},
+
+    pub fn init(gpa: std.mem.Allocator) Drawing {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Drawing) void {
+        self.cache.deinit(self.arena.child_allocator);
+        for (self.faces.items) |f| win.release(f);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// The allocator for data the drawing owns (paths, stops, dashes, glyphs).
+    pub fn allocator(self: *Drawing) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
+    pub fn addPath(self: *Drawing, p: Path) !u32 {
+        try self.paths.append(self.allocator(), p);
+        return @intCast(self.paths.items.len - 1);
+    }
+    pub fn addStroke(self: *Drawing, s: Stroke) !u32 {
+        try self.strokes.append(self.allocator(), s);
+        return @intCast(self.strokes.items.len - 1);
+    }
+    pub fn addGradient(self: *Drawing, gr: Gradient) !u32 {
+        try self.gradients.append(self.allocator(), gr);
+        return @intCast(self.gradients.items.len - 1);
+    }
+    pub fn addClip(self: *Drawing, c: Clip) !u32 {
+        try self.clips.append(self.allocator(), c);
+        return @intCast(self.clips.items.len - 1);
+    }
+    pub fn addImage(self: *Drawing, img: Image) !u32 {
+        try self.images.append(self.allocator(), img);
+        return @intCast(self.images.items.len - 1);
+    }
+    pub fn addRun(self: *Drawing, r: GlyphRun) !u32 {
+        try self.runs.append(self.allocator(), r);
+        return @intCast(self.runs.items.len - 1);
+    }
+    /// Adds (AddRefs) a font face, or returns the index it already has.
+    pub fn addFace(self: *Drawing, face: *win.dwrite.FontFace) !u32 {
+        for (self.faces.items, 0..) |f, i| if (f == face) return @intCast(i);
+        try self.faces.append(self.allocator(), win.addRef(face));
+        return @intCast(self.faces.items.len - 1);
+    }
+    pub fn add(self: *Drawing, c: Command) !void {
+        try self.commands.append(self.allocator(), c);
+    }
+
+    /// Plays the drawing onto `dc` (between the host's BeginDraw and EndDraw), with
+    /// `transform` mapping the drawing's coordinates (CSS px) to the target's (DIPs).
+    /// Device-independent resources are cached in the drawing; device-dependent ones are
+    /// made per call, so a lost device needs nothing rebuilt here.
+    pub fn draw(self: *Drawing, dc: *win.d2d.DeviceContext, transform: Matrix) player.Error!void {
+        return player.play(self, dc, transform);
+    }
+
+    /// Records the drawing into a new command list on `dc`'s device, for fast replay with
+    /// `dc.drawImage`. The list is device-dependent: record again after RecreateTarget.
+    pub fn record(self: *Drawing, dc: *win.d2d.DeviceContext, transform: Matrix) player.Error!*win.d2d.CommandList {
+        return player.record(self, dc, transform);
+    }
+};
+
+test "build a small drawing" {
+    var d: Drawing = .init(std.testing.allocator);
+    defer d.deinit();
+    var b: g.PathBuilder = .{};
+    try b.moveTo(d.allocator(), .{ .x = 0, .y = 0 });
+    try b.lineTo(d.allocator(), .{ .x = 10, .y = 0 });
+    try b.lineTo(d.allocator(), .{ .x = 10, .y = 10 });
+    try b.close(d.allocator());
+    const p = try d.addPath(try b.finish(d.allocator(), .nonzero));
+    try d.add(.{ .fill = .{ .path = p, .paint = .{ .solid = .black } } });
+    try std.testing.expectEqual(1, d.commands.items.len);
+}

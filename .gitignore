@@ -1,0 +1,12 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+
+# A local copy of a test suite, if kept here, and captured references (qwire refs):
+# fetched or regenerated, never committed.
+tests/svg/resvg/
+tests/svg/references/
+tests/math/references/
+
+# Machine-specific paths for the test tools.
+tests/local.json
