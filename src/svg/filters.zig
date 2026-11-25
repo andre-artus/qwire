@@ -78,8 +78,10 @@ const Ctx = struct {
             return .source_graphic;
         }
         if (std.mem.eql(u8, v, "BackgroundImage") or std.mem.eql(u8, v, "BackgroundAlpha")) {
-            c.b.reportOnce(.unsupported, c.b.loc(el), v, "filter input {s} is not supported; transparent instead", .{v});
-            return .transparent;
+            // The background comes from SVG 1.1's enable-background, which browsers never
+            // implemented; resvg uses the source graphic for both, and so do we.
+            c.b.reportOnce(.approximation, c.b.loc(el), v, "filter input {s} is drawn as SourceGraphic (as resvg does)", .{v});
+            return .source_graphic;
         }
         if (c.names.get(v)) |i| return .{ .result = i };
         // A reference to a result that doesn't exist (yet) means the default input.
