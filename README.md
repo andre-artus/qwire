@@ -126,17 +126,18 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Structure | `svg` (nested), `g`, `defs`, `use`, `symbol`, `switch`, `systemLanguage`, `a`, viewBox, preserveAspectRatio, `transform` (attribute and CSS), `transform-origin`, `display`, `visibility`, `overflow` clipping, cycle and expansion limits | `image` holding SVG |
 | Shapes and paint | all shapes, full path grammar with error recovery, fill/stroke, opacities, rules, caps, joins, miter limit, dashes, zero-length caps, `paint-order`, `vector-effect`, linear and radial gradients (units, transforms, spread, `href` chains), patterns (units, content units, viewBox, `patternTransform` with `transform-origin`, `href` chains, nested), markers (auto orientation, units, viewBox), clip paths (units, nested, text), masks (luminance and alpha, units, regions, nested), group opacity, `<image>` (data URIs, files through the host resolver, `image-rendering`) | blend modes, `context-fill`/`context-stroke`, radial `fr` (drawn as 0), focal points outside the circle (moved onto it) |
 | Filters (tier 2) | every `fe*` primitive except `feImage`, run as Direct2D effects at device resolution: blur, offset, flood, composite (including arithmetic), merge, blend, colour matrix, component transfer, morphology, tile, turbulence, displacement map, convolve matrix, diffuse and specular lighting (distant, point and spot lights), drop shadow; filter and primitive regions and units, `in`/`result`, linearRGB and sRGB | `feImage`; BackgroundImage, FillPaint and StrokePaint inputs (transparent instead); CSS filter functions |
-| Text | `text`/`tspan`/`tref`, white space as browsers handle it, shaping by DirectWrite (kerning, ligatures, marks), x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, `font-kerning`, per-character fallback through the `font-family` list and then the system (each system substitution reported), stroked text and halos via outlines, text in clip paths | bidi reordering, `textPath`, `textLength`, vertical text, decoration |
+| Text | `text`/`tspan`/`tref`, white space as browsers handle it, shaping by DirectWrite (kerning, ligatures, marks), x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, `font-kerning`, per-character fallback through the `font-family` list and then the system (each system substitution reported), stroked text and halos via outlines, text in clip paths, `textPath` (href to any shape or the SVG 2 `path` attribute, `startOffset`, `side`, `text-anchor`, dx/dy/rotate and baseline shifts along the path) | bidi reordering, textPath `method="stretch"`, `textLength`, vertical text, decoration |
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
 
-Against resvg's references (300 px), 1,394 of 1,780 tests are within 1% of pixels. By
+Against resvg's references (300 px), 1,415 of 1,780 tests are within 1% of pixels. By
 category: shapes 128/133, painting 263/314, structure 230/267, paint servers 152/163,
-filters 296/416, text 236/387, masking 89/100. The runner renders the resvg suite with that
+filters 296/416, text 257/387, masking 89/100. The runner renders the resvg suite with that
 harness's font setup: the generic families map to its test fonts, and fallback goes through
 them before the system's. Install every font in its `tests/fonts`, all weights; the runner
 names the families that are missing. Some references follow SVG 1.1 or resvg's own
 choices where browsers differ. Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size
-of 100×100, `medium` font size as 12 px (browsers use 16 px), and specular lighting brighter
+of 100×100, `medium` font size as 12 px (browsers use 16 px), textPath `side="right"` ignored (we follow
+SVG 2, as Firefox does), and specular lighting brighter
 than the spec's formula gives. Those are for
 **Reference wrong** on the review page.
 

@@ -167,7 +167,7 @@ pub const Builder = struct {
         return b.length(l, axis, s);
     }
 
-    fn transformAttr(b: *Builder, el: u32, s: *const Style) Matrix {
+    pub fn transformAttr(b: *Builder, el: u32, s: *const Style) Matrix {
         const m = b.rawTransform(el, s);
         const o = s.transform_origin orelse return m;
         if (m.isIdentity()) return m;

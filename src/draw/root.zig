@@ -1,7 +1,7 @@
 //! The `Drawing` (plain data: paths, paints, glyph runs, groups), its player onto an
 //! ID2D1DeviceContext, and WARP rendering to pixels for tests and CLIs.
 
-const geometry = @import("geometry.zig");
+pub const geometry = @import("geometry.zig");
 const drawing = @import("drawing.zig");
 pub const player = @import("player.zig");
 pub const warp = @import("warp.zig");

@@ -294,6 +294,32 @@ test "text is shaped: kerning narrows the line, font-kerning: none turns it off"
     try testing.expect(!f.diags.has(.invalid_value));
 }
 
+test "textPath: glyphs follow the path, text off its end isn't drawn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // A vertical path going down: glyphs are rotated 90° and placed along it.
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='40' height='100'>
+        \\<path id='p' d='M20 5 V60'/>
+        \\<text font-family='Arial' font-size='16'><textPath href='#p'>HHHHHHHHHHHHHHH</textPath></text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    var top: usize = 100;
+    var bottom: usize = 0;
+    var min_x: usize = 40;
+    for (0..100) |y| for (0..40) |x| {
+        if (p.data[(y * 40 + x) * 4 + 3] > 128) {
+            top = @min(top, y);
+            bottom = @max(bottom, y);
+            min_x = @min(min_x, x);
+        }
+    };
+    try testing.expect(top >= 3 and top <= 8); // starts at the path's start
+    try testing.expect(bottom <= 62); // nothing past the 55-unit path
+    try testing.expect(min_x >= 3 and min_x <= 20); // rotated: glyphs extend left of the path
+}
+
 test "patterns: user-space tiles repeat, objectBoundingBox tiles follow the shape" {
     var f = try Fixture.init();
     defer f.deinit();

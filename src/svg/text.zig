@@ -4,8 +4,11 @@
 //! per-character x/y/dx/dy/rotate on the resulting clusters, text chunks with `text-anchor`,
 //! baselines, glyph runs for fills and outlines for strokes, `paint-order` and clipping.
 //!
-//! Not yet: bidirectional reordering, `textPath`, vertical text, `textLength`, text
-//! decoration. Each is reported when it occurs.
+//! `textPath` puts glyphs along a path: each glyph's midpoint at its distance along the path,
+//! rotated to the tangent there; glyphs off either end aren't drawn (SVG 2 §11.8).
+//!
+//! Not yet: bidirectional reordering, vertical text, `textLength`, text decoration, textPath
+//! `method="stretch"`. Each is reported when it occurs.
 
 const std = @import("std");
 const css = @import("css");
@@ -31,6 +34,12 @@ const Char = struct {
     rotate: ?f32 = null,
     /// baseline-shift accumulated from the enclosing tspans (positive up).
     shift: Shift = .{},
+    /// The textPath the character is on (index into Layout.paths), if any.
+    path: ?u16 = null,
+    /// The first character of a textPath: starts a chunk at distance 0 along the path.
+    path_start: bool = false,
+    /// Off the path's ends (or on an invalid path): not drawn.
+    hidden: bool = false,
     // after layout
     face: *font.Face = undefined,
     /// The glyphs of this character's cluster: `Layout.glyphs[g0..][0..gn]`. Only the first
@@ -64,6 +73,45 @@ const Shift = struct {
     }
 };
 
+/// A textPath's geometry: a polyline in the text's user space, with cumulative lengths.
+const TextPath = struct {
+    points: []const draw.Point = &.{},
+    /// Distance along the path at each point.
+    cum: []const f32 = &.{},
+    /// True where a new subpath starts (no length is walked across the jump).
+    jump: []const bool = &.{},
+    length: f32 = 0,
+    start_offset: f32 = 0,
+    /// The y of the current text position where the textPath starts (dy and baseline shifts
+    /// are offsets from it, across the path).
+    y0: f32 = 0,
+
+    const At = struct { p: draw.Point, t: draw.Point };
+
+    /// The point and unit tangent at distance `d`, or null off the ends.
+    fn at(tp: *const TextPath, d: f32) ?At {
+        if (tp.points.len < 2 or d < 0 or d > tp.length) return null;
+        var lo: usize = 0;
+        var hi: usize = tp.cum.len - 1;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (tp.cum[mid] <= d) lo = mid else hi = mid;
+        }
+        // Skip zero-length (jump) segments.
+        var i = lo;
+        while (i + 1 < tp.points.len and (tp.jump[i + 1] or tp.cum[i + 1] == tp.cum[i])) : (i += 1) {}
+        if (i + 1 >= tp.points.len) i = lo;
+        const a = tp.points[i];
+        const b = tp.points[i + 1];
+        const seg = tp.cum[i + 1] - tp.cum[i];
+        const t = if (seg > 0) std.math.clamp((d - tp.cum[i]) / seg, 0, 1) else 0;
+        const v = b.sub(a);
+        const len = v.length();
+        const tan: draw.Point = if (len > 0) v.scale(1 / len) else .{ .x = 1, .y = 0 };
+        return .{ .p = a.add(v.scale(t)), .t = tan };
+    }
+};
+
 const PosLists = struct {
     start: usize,
     end: usize,
@@ -83,6 +131,13 @@ const Layout = struct {
     bbox: ?Rect,
 };
 
+fn isPathTag(t: @import("names.zig").Tag) bool {
+    return switch (t) {
+        .path, .rect, .circle, .ellipse, .line, .polyline, .polygon => true,
+        else => false,
+    };
+}
+
 const Collector = struct {
     b: *Builder,
     chars: std.ArrayList(Char) = .empty,
@@ -90,6 +145,9 @@ const Collector = struct {
     /// The last kept character was a collapsible space (or we're at the start).
     after_space: bool = true,
     truncated: bool = false,
+    paths: std.ArrayList(TextPath) = .empty,
+    current_path: ?u16 = null,
+    path_start_pending: bool = false,
 
     fn add(c: *Collector, el: u32, s: *const Style, shift: Shift) build_mod.Error!void {
         const b = c.b;
@@ -100,13 +158,28 @@ const Collector = struct {
         while (it.next()) |child| {
             switch (b.doc.tag(child)) {
                 .text_node => try c.text(b.doc.text(child), child, s, shift),
-                .tspan, .a, .textPath => {
-                    if (b.doc.tag(child) == .textPath)
-                        b.reportOnceText(child, "textPath", "<textPath> is not supported yet; its text is drawn in a straight line");
+                .tspan, .a => {
                     const cs = try b.scratch.create(Style);
                     cs.* = try b.styler.compute(child, s);
                     if (!cs.display) continue;
                     try c.add(child, cs, shift.with(cs));
+                },
+                .textPath => {
+                    if (c.current_path != null) {
+                        b.reportOnce(.invalid_value, b.doc.location(child), "nested-textPath", "<textPath> inside another <textPath> is ignored (it must be a direct child of <text>)", .{});
+                        continue;
+                    }
+                    const cs = try b.scratch.create(Style);
+                    cs.* = try b.styler.compute(child, s);
+                    if (!cs.display) continue;
+                    const tp = try c.pathFor(child, cs);
+                    try c.paths.append(b.scratch, tp);
+                    const saved = c.current_path;
+                    c.current_path = @intCast(c.paths.items.len - 1);
+                    c.path_start_pending = true;
+                    try c.add(child, cs, shift.with(cs));
+                    c.current_path = saved;
+                    c.path_start_pending = false;
                 },
                 .tref => {
                     const cs = try b.scratch.create(Style);
@@ -123,7 +196,9 @@ const Collector = struct {
         }
         const end = c.chars.items.len;
         c.lists.items[list_index].end = end;
-        // Positioning attributes of this element (resolved with its own style).
+        // Positioning attributes of this element (resolved with its own style); a textPath
+        // has none.
+        if (b.doc.tag(el) == .textPath) return;
         var pl = &c.lists.items[list_index];
         pl.x = try c.list(el, "x", .x, s);
         pl.y = try c.list(el, "y", .y, s);
@@ -137,6 +212,107 @@ const Collector = struct {
         }
         if (b.doc.attr(el, "textLength") != null)
             b.reportOnceText(el, "textLength", "textLength is not supported yet; text drawn at its natural length");
+    }
+
+    /// The geometry of a textPath: its `path` attribute (SVG 2) or the shape `href` refers
+    /// to, in the text's user space (with the shape's transform), flattened. An invalid
+    /// reference gives an empty path: its text isn't drawn (SVG 2 §11.8.1).
+    fn pathFor(c: *Collector, el: u32, s: *const Style) build_mod.Error!TextPath {
+        const b = c.b;
+        b.pb.reset();
+        var m: draw.Matrix = .identity;
+        var from_attr = false;
+        if (b.doc.attr(el, "path")) |d| {
+            const r = attrs.parsePath(b.gpa, d, &b.pb, b.doc.limits.max_path_commands) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.LimitExceeded => return .{},
+            };
+            // Path data is used up to its first error, like a <path>; only a path attribute
+            // that yields nothing falls back to href (SVG 2 §11.8.1).
+            _ = r;
+            from_attr = b.pb.verbs.items.len > 0;
+            if (!from_attr) b.pb.reset();
+        }
+        if (!from_attr) {
+            const target = b.doc.href(el) orelse {
+                const v = b.doc.attr(el, "href") orelse "";
+                diag.reportFallback(b.diags, .reference, b.doc.location(el), "<textPath> refers to '{s}', which doesn't exist", .{v}, "its text isn't drawn", .{});
+                return .{};
+            };
+            if (!isPathTag(b.doc.tag(target))) {
+                diag.reportFallback(b.diags, .reference, b.doc.location(el), "<textPath> refers to a <{s}>, not a shape", .{b.doc.localName(target)}, "its text isn't drawn", .{});
+                return .{};
+            }
+            const ts = try b.styler.originalStyle(target);
+            if (!try b.shapePath(target, ts)) return .{};
+            m = b.transformAttr(target, ts);
+        }
+        if (b.doc.attr(el, "method")) |v| if (std.mem.eql(u8, attrs.trim(v), "stretch"))
+            b.reportOnceText(el, "textPath-stretch", "textPath method=\"stretch\" is not supported; glyphs are placed as for align");
+
+        // Flatten: lines as they are, curves in 24 steps each.
+        var pts: std.ArrayList(draw.Point) = .empty;
+        var jumps: std.ArrayList(bool) = .empty;
+        const verbs = b.pb.verbs.items;
+        const ps = b.pb.points.items;
+        var pi: usize = 0;
+        var cur: draw.Point = .{ .x = 0, .y = 0 };
+        var start: draw.Point = cur;
+        for (verbs) |v| switch (v) {
+            .move => {
+                cur = ps[pi];
+                start = cur;
+                pi += 1;
+                try pts.append(b.scratch, m.apply(cur));
+                try jumps.append(b.scratch, true);
+            },
+            .line => {
+                cur = ps[pi];
+                pi += 1;
+                try pts.append(b.scratch, m.apply(cur));
+                try jumps.append(b.scratch, false);
+            },
+            .quad, .cubic => {
+                const n: usize = if (v == .quad) 2 else 3;
+                const q = ps[pi..][0..n];
+                const steps = 24;
+                for (1..steps + 1) |k| {
+                    const t = @as(f32, @floatFromInt(k)) / steps;
+                    const p = if (v == .quad) draw.geometry.quadAt(cur, q[0], q[1], t) else draw.geometry.cubicAt(cur, q[0], q[1], q[2], t);
+                    try pts.append(b.scratch, m.apply(p));
+                    try jumps.append(b.scratch, false);
+                }
+                cur = q[n - 1];
+                pi += n;
+            },
+            .close => {
+                cur = start;
+                try pts.append(b.scratch, m.apply(cur));
+                try jumps.append(b.scratch, false);
+            },
+        };
+        if (b.doc.attr(el, "side")) |v| if (std.mem.eql(u8, attrs.trim(v), "right")) {
+            std.mem.reverse(draw.Point, pts.items);
+            // After reversing, a jump marks the point before which the subpath started.
+            const j = jumps.items;
+            std.mem.reverse(bool, j);
+            var k: usize = j.len;
+            while (k > 1) : (k -= 1) j[k - 1] = j[k - 2];
+            if (j.len > 0) j[0] = true;
+        };
+        const cum = try b.scratch.alloc(f32, pts.items.len);
+        var total: f32 = 0;
+        for (pts.items, 0..) |p, k| {
+            if (k > 0 and !jumps.items[k]) total += p.sub(pts.items[k - 1]).length();
+            cum[k] = total;
+        }
+        var start_offset: f32 = 0;
+        if (b.doc.attr(el, "startOffset")) |v| {
+            if (attrs.parseLength(v)) |l| {
+                start_offset = if (l.unit == .percent) l.value / 100 * total else b.length(l, .other, s);
+            } else diag.report(b.diags, .invalid_value, b.doc.location(el), "invalid startOffset=\"{s}\"; using 0", .{v});
+        }
+        return .{ .points = pts.items, .cum = cum, .jump = jumps.items, .length = total, .start_offset = start_offset };
     }
 
     /// <tref href="#id">: the character data of the referenced element (all its descendant
@@ -203,7 +379,8 @@ const Collector = struct {
                 c.truncated = true;
                 return;
             }
-            try c.chars.append(b.scratch, .{ .cp = cp, .style = s, .el = el, .shift = shift });
+            try c.chars.append(b.scratch, .{ .cp = cp, .style = s, .el = el, .shift = shift, .path = c.current_path, .path_start = c.path_start_pending });
+            c.path_start_pending = false;
         }
     }
 };
@@ -327,14 +504,40 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         r = e;
     }
 
-    // Positions and chunks.
+    // Positions and chunks. Along a textPath, x is the distance along the path and y the
+    // offset across it; chunks are finished (anchored, and mapped onto their path) as they
+    // close, so text after a textPath can continue from where the path text ended.
+    const paths = c.paths.items;
     var x: f32 = 0;
     var y: f32 = 0;
     var chunk: u32 = 0;
+    var chunk_start: usize = 0;
+    var before_path: draw.Point = .{ .x = 0, .y = 0 };
     for (chars, 0..) |*ch, i| {
-        if (i > 0 and (ch.x != null or ch.y != null)) chunk += 1;
+        const left_path = i > 0 and chars[i - 1].path != null and ch.path == null;
+        if (i > 0 and (ch.x != null or (ch.y != null and ch.path == null) or ch.path_start or left_path)) {
+            const end = finishChunk(chars[chunk_start..i], paths);
+            if (left_path) {
+                // Continue where the path text ended, or, if none of it was drawn, where the
+                // text was before the textPath.
+                const e = end orelse before_path;
+                x = e.x;
+                y = e.y;
+            }
+            chunk += 1;
+            chunk_start = i;
+        }
+        if (ch.path_start) {
+            before_path = .{ .x = x, .y = y };
+            x = 0;
+            paths[ch.path.?].y0 = y;
+        }
         if (ch.x) |v| x = v;
-        if (ch.y) |v| y = v;
+        // On a path, x is a distance along it and only dy moves across it: absolute y is
+        // ignored (SVG 2 §11.8.3).
+        if (ch.y) |v| if (ch.path == null) {
+            y = v;
+        };
         x += ch.dx;
         y += ch.dy;
         ch.px = x;
@@ -344,31 +547,53 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing;
         if (ch.cp == ' ') x += ch.style.word_spacing;
     }
-    // text-anchor per chunk (the anchor of the chunk's first character).
-    var i: usize = 0;
-    while (i < chars.len) {
-        var j = i;
-        while (j < chars.len and chars[j].chunk == chars[i].chunk) j += 1;
-        const first = chars[i];
-        const last = chars[j - 1];
-        const width = last.px + last.advance - first.px;
-        const shift: f32 = switch (first.style.text_anchor) {
-            .start => if (first.style.rtl) -width else 0,
-            .middle => -width / 2,
-            .end => if (first.style.rtl) 0 else -width,
-        };
-        for (chars[i..j]) |*ch| ch.px += shift;
-        i = j;
-    }
+    if (chars.len > 0) _ = finishChunk(chars[chunk_start..], paths);
 
     var box: ?Rect = null;
     for (chars) |ch| {
+        if (ch.hidden) continue;
         const sc = ch.face.scale(ch.style.font_size);
         const asc = @as(f32, @floatFromInt(ch.face.metrics.ascent)) * sc;
         const desc = @as(f32, @floatFromInt(ch.face.metrics.descent)) * sc;
         box = Rect.unite(box, .{ .x = ch.px, .y = ch.py - asc, .w = ch.advance, .h = asc + desc });
     }
     return .{ .chars = chars, .glyphs = glyphs.items, .advances = advances.items, .offsets = offsets.items, .bbox = box };
+}
+
+/// Applies text-anchor to a chunk (the anchor of its first character) and, for a chunk on a
+/// textPath, maps it onto the path. Returns where path text ended (for text after it).
+fn finishChunk(chunk: []Char, paths: []TextPath) ?draw.Point {
+    if (chunk.len == 0) return null;
+    const first = chunk[0];
+    const last = chunk[chunk.len - 1];
+    const width = last.px + last.advance - first.px;
+    const shift: f32 = switch (first.style.text_anchor) {
+        .start => if (first.style.rtl) -width else 0,
+        .middle => -width / 2,
+        .end => if (first.style.rtl) 0 else -width,
+    };
+    for (chunk) |*ch| ch.px += shift;
+    const pi = first.path orelse return null;
+    const tp = &paths[pi];
+    var end: ?draw.Point = null;
+    for (chunk) |*ch| {
+        // The glyph's midpoint goes on the path; across the path, dy and baseline shifts.
+        const along = tp.start_offset + ch.px + ch.advance / 2;
+        const off = ch.py - tp.y0;
+        const at = tp.at(along) orelse {
+            ch.hidden = true;
+            continue;
+        };
+        const normal: draw.Point = .{ .x = -at.t.y, .y = at.t.x };
+        const origin = at.p.sub(at.t.scale(ch.advance / 2)).add(normal.scale(off));
+        ch.px = origin.x;
+        ch.py = origin.y;
+        const angle = std.math.radiansToDegrees(std.math.atan2(at.t.y, at.t.x));
+        ch.rotate = angle + (ch.rotate orelse 0);
+        if (ch.rotate.? == 0) ch.rotate = 1e-6; // keep path glyphs in runs of their own
+        end = origin.add(at.t.scale(ch.advance));
+    }
+    return end;
 }
 
 /// Whether `c` can be shaped in the same run as the run starting at `start`.
@@ -421,11 +646,12 @@ fn baselineShift(ch: *const Char, text_style: *const Style) f32 {
 /// A run of characters drawn together: same face, style and baseline, no rotation.
 fn runEnd(chars: []const Char, i: usize) usize {
     var j = i + 1;
+    if (chars[i].hidden) return j;
     if (chars[i].rotate != null and chars[i].rotate.? != 0) return j;
     while (j < chars.len) : (j += 1) {
         const a = chars[j - 1];
         const c = chars[j];
-        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk) break;
+        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden) break;
         if (c.rotate != null and c.rotate.? != 0) break;
     }
     return j;
@@ -441,7 +667,7 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
         const run = lay.chars[i..j];
         i = j;
         const st = run[0].style;
-        if (!st.visible) continue;
+        if (!st.visible or run[0].hidden) continue;
         // Skip runs of spaces only.
         var all_space = true;
         for (run) |ch| if (ch.cp != ' ') {
@@ -513,7 +739,7 @@ pub fn outlinePath(b: *Builder, el: u32, s: *const Style) build_mod.Error!?u32 {
     var all: draw.PathBuilder = .{};
     defer all.deinit(b.gpa);
     for (lay.chars) |ch| {
-        if (ch.cp == ' ' or ch.gn == 0 or !ch.style.visible) continue;
+        if (ch.cp == ' ' or ch.gn == 0 or ch.hidden or !ch.style.visible) continue;
         var m = Matrix.translate(ch.px, ch.py);
         if (ch.rotate) |r| m = m.pre(Matrix.rotate(r));
         const g = lay.glyphs[ch.g0..][0..ch.gn];
