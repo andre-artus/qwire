@@ -129,9 +129,9 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Text | `text`/`tspan`/`tref`, white space as browsers handle it, shaping by DirectWrite (kerning, ligatures, marks), x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, `font-kerning`, per-character fallback through the `font-family` list and then the system (each system substitution reported), stroked text and halos via outlines, text in clip paths, `textPath` (href to any shape or the SVG 2 `path` attribute, `startOffset`, `side`, `text-anchor`, dx/dy/rotate and baseline shifts along the path), `text-decoration` (propagated from ancestors with their paint, following dy, rotate and paths), `textLength` with `lengthAdjust` (spacing, spacingAndGlyphs; the innermost wins), bidirectional text (levels by DirectWrite per chunk, `direction`, `unicode-bidi: bidi-override`, right-to-left shaping and mirroring), vertical text (`writing-mode` tb, tb-rl, vertical-rl/lr: CJK upright with vertical forms, other scripts sideways, central baseline, on paths too) | textPath `method="stretch"`, `glyph-orientation-vertical` |
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
 
-Against resvg's references (300 px), 1,574 of 1,780 tests are within 1% of pixels. By
+Against resvg's references (300 px), 1,575 of 1,780 tests are within 1% of pixels. By
 category: shapes 128/133, painting 299/314, structure 250/267, paint servers 152/163,
-filters 349/416, text 300/387, masking 96/100. The runner renders the resvg suite with that
+filters 349/416, text 300/387, masking 97/100. The runner renders the resvg suite with that
 harness's font setup: the generic families map to its test fonts, and fallback goes through
 them before the system's (its older "Mplus 1p" is an alias for M PLUS 1p). Install every font in its `tests/fonts`, all weights; the runner
 names the families that are missing. Some references follow SVG 1.1 or resvg's own

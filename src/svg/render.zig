@@ -397,6 +397,20 @@ pub const Builder = struct {
         return .{ .mask = .{ .index = index, .el = el, .content = content, .user = user, .user_style = user_style, .region = region } };
     }
 
+    /// Whether following `mask` on <mask> elements from `id` reaches a mask being drawn.
+    fn maskChainLoops(b: *Builder, id: []const u8) bool {
+        var cur = id;
+        var steps: usize = 0;
+        while (steps < 64) : (steps += 1) {
+            const el = b.doc.byId(cur) orelse return false;
+            if (b.doc.tag(el) != .mask) return false;
+            if (b.active.contains(el)) return true;
+            const ms = b.styler.originalStyle(el) catch return false;
+            cur = ms.mask orelse return false;
+        }
+        return true;
+    }
+
     /// The mask's own drawing, in the masked element's user space. A `mask` on the <mask>
     /// element masks this drawing in turn.
     fn renderMaskContent(b: *Builder, plan: MaskPlan, m: Matrix) Error!void {
@@ -404,7 +418,10 @@ pub const Builder = struct {
         defer b.leave(plan.el);
         const ms = try b.styler.originalStyle(plan.el);
         var nested: ?MaskPlan = null;
-        if (ms.mask) |mid| switch (try b.planMask(mid, plan.user, plan.user_style)) {
+        if (ms.mask) |mid| if (b.maskChainLoops(mid)) {
+            // As resvg does: a mask's `mask` that leads back to a mask in use is dropped.
+            diag.reportFallback(b.diags, .reference, b.loc(plan.el), "mask '#{s}' on this mask leads back to it", .{mid}, "ignored", .{});
+        } else switch (try b.planMask(mid, plan.user, plan.user_style)) {
             .unmasked => {},
             .hidden => return,
             .mask => |mp| nested = mp,
