@@ -53,6 +53,10 @@ pub const Face = struct {
     /// The family name as installed.
     family: []const u8,
     metrics: dw.FontMetrics,
+    /// Subscript and superscript baseline offsets from the font (OS/2), in design units,
+    /// positive up; estimated (-0.2 em, +0.4 em... as browsers do) if the font lacks them.
+    subscript_y: i32 = 0,
+    superscript_y: i32 = 0,
 
     pub fn has(f: *const Face, cp: u21) bool {
         return f.font.hasCharacter(cp);
@@ -156,6 +160,17 @@ pub const Fonts = struct {
         const fname = try fam.name(a);
         const f = try a.create(Face);
         f.* = .{ .font = font, .face = face, .family = fname, .metrics = face.metrics() };
+        const em: i32 = f.metrics.design_units_per_em;
+        f.subscript_y = -@divTrunc(em, 5);
+        f.superscript_y = @divTrunc(em * 2, 5);
+        if (win.base.query(dw.FontFace1, face)) |f1| {
+            defer win.release(f1);
+            var m1: dw.FontMetrics1 = undefined;
+            f1.vtbl.GetMetrics(f1, &m1);
+            // DirectWrite reports both with y up (OS/2 stores the subscript offset downward).
+            if (m1.subscript_position_y != 0) f.subscript_y = m1.subscript_position_y;
+            if (m1.superscript_position_y != 0) f.superscript_y = m1.superscript_position_y;
+        }
         return f;
     }
 
@@ -289,15 +304,21 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
         try runs.append(fonts.gpa, .{ .start = 0, .len = @intCast(text.len), .analysis = .{} });
     }
 
-    var feature_list: [4]dw.FontFeature = undefined;
+    // A feature list replaces DirectWrite's defaults entirely, so when one is needed it
+    // lists the defaults too, with only the requested ones switched off.
+    var feature_list: [12]dw.FontFeature = undefined;
     var nf: u32 = 0;
-    if (!options.kerning) {
-        feature_list[nf] = .{ .tag = dw.featureTag("kern"), .parameter = 0 };
-        nf += 1;
-    }
-    if (!options.ligatures) {
-        inline for (.{ "liga", "clig", "dlig" }) |t| {
-            feature_list[nf] = .{ .tag = dw.featureTag(t), .parameter = 0 };
+    if (!options.kerning or !options.ligatures) {
+        const lig: u32 = @intFromBool(options.ligatures);
+        const features = [_]struct { tag: u32, on: u32 }{
+            .{ .tag = dw.featureTag("ccmp"), .on = 1 },   .{ .tag = dw.featureTag("locl"), .on = 1 },
+            .{ .tag = dw.featureTag("rlig"), .on = 1 },   .{ .tag = dw.featureTag("calt"), .on = 1 },
+            .{ .tag = dw.featureTag("mark"), .on = 1 },   .{ .tag = dw.featureTag("mkmk"), .on = 1 },
+            .{ .tag = dw.featureTag("rclt"), .on = 1 },   .{ .tag = dw.featureTag("kern"), .on = @intFromBool(options.kerning) },
+            .{ .tag = dw.featureTag("liga"), .on = lig }, .{ .tag = dw.featureTag("clig"), .on = lig },
+        };
+        for (features) |f| {
+            feature_list[nf] = .{ .tag = f.tag, .parameter = f.on };
             nf += 1;
         }
     }
@@ -500,11 +521,23 @@ test "shaping applies kerning and ligatures" {
     const plain = try shape(&fonts, arena.allocator(), f, av, 100, .{ .kerning = false });
     try std.testing.expectEqual(2, kerned.glyphs.len);
     try std.testing.expect(kerned.advances[0] < plain.advances[0]); // "AV" is kerned tighter
+    // Turning ligatures off (letter-spacing) must keep kerning.
+    const kerned_nolig = try shape(&fonts, arena.allocator(), f, av, 100, .{ .ligatures = false });
+    try std.testing.expectApproxEqAbs(kerned.advances[0], kerned_nolig.advances[0], 0.01);
     const fi = win.L("fi");
     const lig = try shape(&fonts, arena.allocator(), f, fi, 100, .{});
     const nolig = try shape(&fonts, arena.allocator(), f, fi, 100, .{ .ligatures = false });
     try std.testing.expectEqual(2, nolig.glyphs.len);
     if (lig.glyphs.len == 1) try std.testing.expectEqual(lig.clusters[0], lig.clusters[1]); // one cluster
+}
+
+test "sub- and superscript offsets come from the font" {
+    const gpa = std.testing.allocator;
+    var fonts = try Fonts.init(gpa, .{});
+    defer fonts.deinit();
+    const f = (try fonts.family("Arial", 400, .normal)).?;
+    try std.testing.expect(f.subscript_y < 0); // below the baseline
+    try std.testing.expect(f.superscript_y > 0); // above
 }
 
 test "glyph outline" {

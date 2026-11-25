@@ -29,6 +29,8 @@ const Char = struct {
     dx: f32 = 0,
     dy: f32 = 0,
     rotate: ?f32 = null,
+    /// baseline-shift accumulated from the enclosing tspans (positive up).
+    shift: Shift = .{},
     // after layout
     face: *font.Face = undefined,
     /// The glyphs of this character's cluster: `Layout.glyphs[g0..][0..gn]`. Only the first
@@ -41,6 +43,25 @@ const Char = struct {
     py: f32 = 0,
     /// Vertical shift from baseline alignment, already in py.
     chunk: u32 = 0,
+};
+
+/// Nested baseline-shift: lengths in px, and sub/super as sums of the font sizes they were
+/// set at (resolved with the font's sub/superscript offsets once the face is known).
+const Shift = struct {
+    px: f32 = 0,
+    sub: f32 = 0,
+    super: f32 = 0,
+
+    fn with(s: Shift, st: *const Style) Shift {
+        var r = s;
+        switch (st.baseline_shift) {
+            .baseline => {},
+            .sub => r.sub += st.font_size,
+            .super => r.super += st.font_size,
+            .length => |l| r.px += if (l.unit == .percent) l.value / 100 * st.font_size else (style_mod.absoluteLength(l, st.font_size, 16) orelse 0),
+        }
+        return r;
+    }
 };
 
 const PosLists = struct {
@@ -70,7 +91,7 @@ const Collector = struct {
     after_space: bool = true,
     truncated: bool = false,
 
-    fn add(c: *Collector, el: u32, s: *const Style) build_mod.Error!void {
+    fn add(c: *Collector, el: u32, s: *const Style, shift: Shift) build_mod.Error!void {
         const b = c.b;
         const start = c.chars.items.len;
         const list_index = c.lists.items.len;
@@ -78,16 +99,26 @@ const Collector = struct {
         var it = b.doc.children(el);
         while (it.next()) |child| {
             switch (b.doc.tag(child)) {
-                .text_node => try c.text(b.doc.text(child), child, s),
+                .text_node => try c.text(b.doc.text(child), child, s, shift),
                 .tspan, .a, .textPath => {
                     if (b.doc.tag(child) == .textPath)
                         b.reportOnceText(child, "textPath", "<textPath> is not supported yet; its text is drawn in a straight line");
                     const cs = try b.scratch.create(Style);
                     cs.* = try b.styler.compute(child, s);
                     if (!cs.display) continue;
-                    try c.add(child, cs);
+                    try c.add(child, cs, shift.with(cs));
                 },
-                else => {},
+                .tref => {
+                    const cs = try b.scratch.create(Style);
+                    cs.* = try b.styler.compute(child, s);
+                    if (!cs.display) continue;
+                    try c.addTref(child, cs, shift.with(cs));
+                },
+                .title, .desc, .metadata => {},
+                else => |t| if (t != .unknown or b.doc.localName(child).len > 0) {
+                    const name = b.doc.localName(child);
+                    b.reportOnce(.unsupported, b.doc.location(child), name, "<{s}> inside <text> is ignored", .{name});
+                },
             }
         }
         const end = c.chars.items.len;
@@ -108,6 +139,40 @@ const Collector = struct {
             b.reportOnceText(el, "textLength", "textLength is not supported yet; text drawn at its natural length");
     }
 
+    /// <tref href="#id">: the character data of the referenced element (all its descendant
+    /// text), with the tref's own style and positioning (SVG 1.1 §10.6).
+    fn addTref(c: *Collector, el: u32, s: *const Style, shift: Shift) build_mod.Error!void {
+        const b = c.b;
+        const start = c.chars.items.len;
+        const list_index = c.lists.items.len;
+        try c.lists.append(b.scratch, .{ .start = start, .end = start });
+        if (b.doc.href(el)) |target| {
+            if (try b.enter(target)) {
+                defer b.leave(target);
+                try c.textOf(target, el, s, shift);
+            }
+        } else {
+            const v = b.doc.attr(el, "href") orelse "";
+            diag.reportFallback(b.diags, .reference, b.doc.location(el), "<tref> refers to '{s}', which doesn't exist", .{v}, "no text", .{});
+        }
+        c.lists.items[list_index].end = c.chars.items.len;
+        var pl = &c.lists.items[list_index];
+        pl.x = try c.list(el, "x", .x, s);
+        pl.y = try c.list(el, "y", .y, s);
+        pl.dx = try c.list(el, "dx", .x, s);
+        pl.dy = try c.list(el, "dy", .y, s);
+        if (b.doc.attr(el, "rotate")) |v| pl.rotate = (try attrs.parseNumberList(b.scratch, v)) orelse &.{};
+    }
+
+    fn textOf(c: *Collector, el: u32, origin: u32, s: *const Style, shift: Shift) build_mod.Error!void {
+        var it = c.b.doc.children(el);
+        while (it.next()) |child| {
+            if (c.b.doc.tag(child) == .text_node) {
+                try c.text(c.b.doc.text(child), origin, s, shift);
+            } else try c.textOf(child, origin, s, shift);
+        }
+    }
+
     fn list(c: *Collector, el: u32, name: []const u8, axis: Builder.Axis, s: *const Style) build_mod.Error![]const f32 {
         const b = c.b;
         const v = b.doc.attr(el, name) orelse return &.{};
@@ -120,7 +185,7 @@ const Collector = struct {
         return out;
     }
 
-    fn text(c: *Collector, t: []const u8, el: u32, s: *const Style) build_mod.Error!void {
+    fn text(c: *Collector, t: []const u8, el: u32, s: *const Style, shift: Shift) build_mod.Error!void {
         const b = c.b;
         var view = std.unicode.Utf8View.init(t) catch std.unicode.Utf8View.initUnchecked(t);
         var it = view.iterator();
@@ -138,7 +203,7 @@ const Collector = struct {
                 c.truncated = true;
                 return;
             }
-            try c.chars.append(b.scratch, .{ .cp = cp, .style = s, .el = el });
+            try c.chars.append(b.scratch, .{ .cp = cp, .style = s, .el = el, .shift = shift });
         }
     }
 };
@@ -147,7 +212,8 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
     var c: Collector = .{ .b = b };
     const root_style = try b.scratch.create(Style);
     root_style.* = s.*;
-    try c.add(el, root_style);
+    // baseline-shift doesn't apply to <text> itself (only to tspan and the like).
+    try c.add(el, root_style, .{});
     var chars = c.chars.items;
     // Trailing collapsible space.
     if (chars.len > 0 and chars[chars.len - 1].cp == ' ' and !chars[chars.len - 1].style.preserve_space) chars = chars[0 .. chars.len - 1];
@@ -272,7 +338,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         x += ch.dx;
         y += ch.dy;
         ch.px = x;
-        ch.py = y + baselineShift(ch, s);
+        ch.py = y + baselineShift(ch, root_style);
         ch.chunk = chunk;
         // letter-spacing applies per cluster (typographic character unit).
         if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing;
@@ -307,14 +373,13 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
 
 /// Whether `c` can be shaped in the same run as the run starting at `start`.
 fn sameRun(start: Char, c: Char) bool {
-    if (c.face != start.face or c.style != start.style) return false;
-    if (c.x != null or c.y != null or c.dx != 0 or c.dy != 0) return false;
-    const rotated = struct {
-        fn f(ch: Char) bool {
-            return ch.rotate != null and ch.rotate.? != 0;
-        }
-    }.f;
-    return !rotated(start) and !rotated(c);
+    // Shaping runs break only where shaping's inputs change. Positions (x, y, dx, dy, rotate)
+    // apply to the shaped result, as browsers do, so "Te" keeps its kerning under dx.
+    if (c.face != start.face) return false;
+    const a = start.style;
+    const b = c.style;
+    return a.font_size == b.font_size and (a.letter_spacing == 0) == (b.letter_spacing == 0) and
+        a.kerning == b.kerning and std.mem.eql(u8, a.lang, b.lang);
 }
 
 /// Strong right-to-left characters (Hebrew, Arabic, Syriac, Thaana, N'Ko and their forms).
@@ -322,7 +387,8 @@ fn isRtl(cp: u21) bool {
     return (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or (cp >= 0x1E800 and cp <= 0x1EFFF);
 }
 
-/// The vertical offset of a character's glyph from the text's baseline.
+/// The vertical offset (y down) of a character's glyph from the text's position: the chosen
+/// baseline is put on the position, then baseline-shift moves it.
 fn baselineShift(ch: *const Char, text_style: *const Style) f32 {
     const st = ch.style;
     const f = ch.face;
@@ -330,8 +396,11 @@ fn baselineShift(ch: *const Char, text_style: *const Style) f32 {
     const asc = @as(f32, @floatFromInt(f.metrics.ascent)) * sc;
     const desc = @as(f32, @floatFromInt(f.metrics.descent)) * sc;
     const xh = @as(f32, @floatFromInt(f.metrics.x_height)) * sc;
+    // alignment-baseline wins over dominant-baseline (resvg and browsers apply it on <text>
+    // too, though SVG 1.1 lists only tspan and the like).
     const baseline = if (st.alignment_baseline != .auto) st.alignment_baseline else if (st.dominant_baseline != .auto) st.dominant_baseline else text_style.dominant_baseline;
-    var dy: f32 = switch (baseline) {
+    // How far the chosen baseline is above the alphabetic one.
+    const above: f32 = switch (baseline) {
         .auto, .alphabetic => 0,
         .middle => xh / 2,
         .central => (asc - desc) / 2,
@@ -340,13 +409,13 @@ fn baselineShift(ch: *const Char, text_style: *const Style) f32 {
         .text_top => asc,
         .text_bottom, .ideographic => -desc,
     };
-    switch (st.baseline_shift) {
-        .baseline => {},
-        .sub => dy -= st.font_size * 0.2,
-        .super => dy += st.font_size * 0.4,
-        .length => |l| dy += if (l.unit == .percent) l.value / 100 * st.font_size else (style_mod.absoluteLength(l, st.font_size, 16) orelse 0),
-    }
-    return -dy;
+    const em: f32 = @floatFromInt(f.metrics.design_units_per_em);
+    const shift = ch.shift.px +
+        ch.shift.super * @as(f32, @floatFromInt(f.superscript_y)) / em +
+        ch.shift.sub * @as(f32, @floatFromInt(f.subscript_y)) / em;
+    // Putting that baseline on the position moves the glyph down by `above`; a positive
+    // shift moves it up.
+    return above - shift;
 }
 
 /// A run of characters drawn together: same face, style and baseline, no rotation.

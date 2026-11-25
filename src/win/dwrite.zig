@@ -36,6 +36,24 @@ pub const FontMetrics = extern struct {
     strikethrough_thickness: u16,
 };
 
+/// DWRITE_FONT_METRICS1 (IDWriteFontFace1, Windows 8+).
+pub const FontMetrics1 = extern struct {
+    base: FontMetrics,
+    glyph_box_left: i16,
+    glyph_box_top: i16,
+    glyph_box_right: i16,
+    glyph_box_bottom: i16,
+    subscript_position_x: i16,
+    subscript_position_y: i16,
+    subscript_size_x: i16,
+    subscript_size_y: i16,
+    superscript_position_x: i16,
+    superscript_position_y: i16,
+    superscript_size_x: i16,
+    superscript_size_y: i16,
+    has_typographic_metrics: BOOL,
+};
+
 pub const GlyphMetrics = extern struct {
     left_side_bearing: i32,
     advance_width: u32,
@@ -246,6 +264,16 @@ pub const FontFace = extern struct {
         if (exists == 0) return null;
         return .{ .face = self, .data = data.?[0..size], .context = ctx };
     }
+};
+
+/// IDWriteFontFace1: only GetMetrics (with sub/superscript positions).
+pub const FontFace1 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [15]Pad, // 3 GetType .. 17 GetGdiCompatibleGlyphMetrics
+        GetMetrics: *const fn (Self, *FontMetrics1) callconv(.winapi) void, // 18
+    },
+    pub const iid = GUID.parse("a71efdb4-9fdb-4838-ad90-cfc3be8c3daf");
 };
 
 pub const FontFallback = extern struct {
@@ -464,6 +492,7 @@ pub const TextAnalysisSink = extern struct {
 
 test "layouts" {
     try std.testing.expectEqual(8, @sizeOf(ScriptAnalysis));
+    try std.testing.expectEqual(48, @sizeOf(FontMetrics1));
     try std.testing.expectEqual(20, @sizeOf(FontMetrics));
     try std.testing.expectEqual(28, @sizeOf(GlyphMetrics));
 }

@@ -23,6 +23,7 @@ pub const Tag = enum(u8) {
     text,
     tspan,
     textPath,
+    tref,
     linearGradient,
     radialGradient,
     stop,

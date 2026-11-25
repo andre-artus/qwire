@@ -247,7 +247,7 @@ pub const Builder = struct {
                 b.reportOnce(.unsupported, b.loc(el), "foreignObject", "<foreignObject> is not supported; not rendered", .{});
                 return;
             },
-            .tspan, .textPath => return, // only inside <text>
+            .tspan, .textPath, .tref => return, // only inside <text>
             .filter, .feBlend, .feColorMatrix, .feComponentTransfer, .feComposite, .feConvolveMatrix, .feDiffuseLighting, .feDisplacementMap, .feDropShadow, .feFlood, .feGaussianBlur, .feImage, .feMerge, .feMorphology, .feOffset, .feSpecularLighting, .feTile, .feTurbulence => return,
             else => if (tag.isNeverRendered()) return,
         }
@@ -474,7 +474,7 @@ pub const Builder = struct {
         return b.d.addClip(.{ .items = items });
     }
 
-    fn enter(b: *Builder, el: u32) Error!bool {
+    pub fn enter(b: *Builder, el: u32) Error!bool {
         const gop = try b.active.getOrPut(b.scratch, el);
         if (gop.found_existing) {
             diag.reportFallback(b.diags, .reference, b.loc(el), "reference cycle through <{s}>", .{b.doc.localName(el)}, "not rendered", .{});
@@ -482,7 +482,7 @@ pub const Builder = struct {
         }
         return true;
     }
-    fn leave(b: *Builder, el: u32) void {
+    pub fn leave(b: *Builder, el: u32) void {
         _ = b.active.remove(el);
     }
 
