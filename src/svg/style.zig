@@ -88,6 +88,22 @@ pub const BaselineShift = union(enum) { baseline, sub, super, length: Length };
 
 pub const Overflow = enum(u8) { visible, hidden };
 
+pub const DecorationLines = packed struct {
+    underline: bool = false,
+    overline: bool = false,
+    line_through: bool = false,
+
+    pub fn any(l: DecorationLines) bool {
+        return l.underline or l.overline or l.line_through;
+    }
+};
+
+/// An element's text-decoration: its lines and its computed style (their paint).
+pub const Decorator = struct {
+    lines: DecorationLines,
+    style: *const Style,
+};
+
 pub const Style = struct {
     // ---- inherited
     fill: Paint = .{ .color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } } },
@@ -135,7 +151,12 @@ pub const Style = struct {
     linear_filters: bool = true,
     /// color-interpolation: sRGB (initial) or linearRGB (masks compute luminance with it).
     linear_interpolation: bool = false,
+    /// Text decorations in effect: each element with `text-decoration` adds its lines,
+    /// painted with its own fill and stroke (CSS propagates them to descendants' text).
+    decorations: []const Decorator = &.{},
     // ---- not inherited
+    /// This element's own `text-decoration` lines.
+    text_decoration: DecorationLines = .{},
     opacity: f32 = 1,
     display: bool = true,
     overflow: ?Overflow = null,
@@ -164,7 +185,7 @@ pub const Style = struct {
     fn inheritFrom(parent: *const Style) Style {
         var s = parent.*;
         const initial: Style = .{};
-        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+        inline for (.{ "text_decoration", "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
             @field(s, f) = @field(initial, f);
         }
         return s;
@@ -344,6 +365,14 @@ pub const Styler = struct {
             if (std.mem.indexOfScalar(Property, &first, p) != null) continue;
             if (maybe) |src| try self.apply(&s, parent, p, src);
         }
+        if (s.text_decoration.any()) {
+            const own = try self.arena.create(Style);
+            own.* = s;
+            const list = try self.arena.alloc(Decorator, parent.decorations.len + 1);
+            @memcpy(list[0..parent.decorations.len], parent.decorations);
+            list[parent.decorations.len] = .{ .lines = s.text_decoration, .style = own };
+            s.decorations = list;
+        }
         return s;
     }
 
@@ -509,9 +538,7 @@ pub const Styler = struct {
                 self.reportOnce(.unsupported, loc, "mix-blend-mode", "mix-blend-mode is not supported yet; drawn with normal blending", .{});
             },
             .transform_origin => s.transform_origin = transformOrigin(t) orelse return false,
-            .text_decoration => if (!std.mem.eql(u8, ident orelse "x", "none")) {
-                self.reportOnce(.unsupported, loc, "text-decoration", "text-decoration is not supported yet; ignored", .{});
-            },
+            .text_decoration => s.text_decoration = decorationLines(t) orelse return false,
             .clip => self.reportOnce(.unsupported, loc, "clip", "the 'clip' property is not supported; ignored", .{}),
             // Accepted, no effect on a static render (or handled elsewhere).
             .image_rendering => {
@@ -636,6 +663,7 @@ fn styleField(comptime p: Property) []const u8 {
         .shape_rendering => "crisp_edges",
         .image_rendering => "pixelated",
         .font_kerning => "kerning",
+        .text_decoration => "text_decoration",
         .color_interpolation_filters => "linear_filters",
         .color_interpolation => "linear_interpolation",
         .mask_type => "mask_alpha",
@@ -784,6 +812,25 @@ fn spacing(t: []const Token, font_size: f32) ?f32 {
     if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "normal")) 0 else null;
     const l = css.values.parseLength(t) orelse return null;
     return absoluteLength(l, font_size, 16);
+}
+
+/// `text-decoration` lines: `none` or a space-separated set of underline, overline and
+/// line-through (blink is accepted and ignored).
+fn decorationLines(t: []const Token) ?DecorationLines {
+    var l: DecorationLines = .{};
+    var it = css.values.nonWs(t);
+    var n: usize = 0;
+    while (it.next()) |x| : (n += 1) {
+        if (x.isIdent("none") and n == 0 and it.done()) return .{};
+        if (x.isIdent("underline")) {
+            l.underline = true;
+        } else if (x.isIdent("overline")) {
+            l.overline = true;
+        } else if (x.isIdent("line-through")) {
+            l.line_through = true;
+        } else if (!x.isIdent("blink")) return null;
+    }
+    return if (n == 0) null else l;
 }
 
 fn paintOrder(t: []const Token) ?[3]PaintOrderItem {

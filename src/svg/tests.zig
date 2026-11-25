@@ -267,6 +267,33 @@ test "SVG inside <image>: fitted, clipped by objectBoundingBox; relative m after
     try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
 }
 
+test "text-decoration: an ancestor's lines take the text's paint, a tspan's its own" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    // Underline from the <g> (painted like the text: blue); line-through from the tspan
+    // (red), drawn over the glyphs. Arial: underline about 0.1em below the baseline.
+    const src =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60'>" ++
+        "<g fill='green' text-decoration='underline'><text x='5' y='40' font-family='Arial' font-size='40' fill='blue'>" ++
+        "<tspan fill='red' text-decoration='line-through'>HHH</tspan></text></g></svg>";
+    var p = try f.render(src, .{});
+    defer p.deinit(gpa);
+    var blue = false;
+    for (41..47) |y| {
+        const c = px(p, 30, y);
+        if (c[3] > 200 and c[2] > 200 and c[0] < 40 and c[1] < 40) blue = true;
+    }
+    try testing.expect(blue);
+    var red = false;
+    for (20..36) |y| {
+        const c = px(p, 30, y);
+        if (c[3] > 200 and c[0] > 200 and c[1] < 40) red = true;
+    }
+    try testing.expect(red);
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "gradient href: geometry only from the same kind; clipPath transform outside objectBoundingBox" {
     var f = try Fixture.init();
     defer f.deinit();

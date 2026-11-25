@@ -7,7 +7,7 @@
 //! `textPath` puts glyphs along a path: each glyph's midpoint at its distance along the path,
 //! rotated to the tangent there; glyphs off either end aren't drawn (SVG 2 §11.8).
 //!
-//! Not yet: bidirectional reordering, vertical text, `textLength`, text decoration, textPath
+//! Not yet: bidirectional reordering, vertical text, `textLength`, textPath
 //! `method="stretch"`. Each is reported when it occurs.
 
 const std = @import("std");
@@ -660,6 +660,8 @@ fn runEnd(chars: []const Char, i: usize) usize {
 pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!void {
     const lay = try layout(b, el, s);
     if (lay.chars.len == 0) return;
+    // Underlines and overlines go under the text, line-through over it (CSS Text Decoration).
+    try decorations(b, lay, el, s, m, .under);
     const a = b.alloc();
     var i: usize = 0;
     while (i < lay.chars.len) {
@@ -711,7 +713,8 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             origin = .{ .x = 0, .y = 0 };
         };
         for (st.paint_order) |item| switch (item) {
-            .fill => if (try b.paintFor(st.fill, st, lay.bbox, el)) |paint| {
+            .fill => if (try b.paintFor(st.fill, st, lay.bbox, el)) |user_paint| {
+                const paint = try localPaint(b, user_paint, m, tm);
                 const face_index = try b.d.addFace(run[0].face.face);
                 const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets });
                 try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm } });
@@ -727,6 +730,112 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             .markers => {},
         };
     }
+    try decorations(b, lay, el, s, m, .over);
+}
+
+/// A paint given in user space (drawn with `m`) for a run drawn with `tm` (a rotated
+/// glyph's own space): gradients and patterns are re-expressed in that space.
+fn localPaint(b: *Builder, p: draw.Paint, m: Matrix, tm: Matrix) build_mod.Error!draw.Paint {
+    if (std.meta.eql(m, tm)) return p;
+    const inv = tm.invert() orelse return p;
+    const to_local = inv.pre(m);
+    switch (p) {
+        .solid => return p,
+        .gradient => |i| {
+            var g = b.d.gradients.items[i];
+            g.transform = to_local.pre(g.transform);
+            return .{ .gradient = try b.d.addGradient(g) };
+        },
+        .pattern => |i| {
+            var pt = b.d.patterns.items[i];
+            pt.transform = to_local.pre(pt.transform);
+            return .{ .pattern = try b.d.addPattern(pt) };
+        },
+    }
+}
+
+fn hasDecorator(list: []const style_mod.Decorator, st: *const Style) bool {
+    for (list) |d| if (d.style == st) return true;
+    return false;
+}
+
+/// Draws text decorations: per character in its own position (so they follow dx/dy, rotate
+/// and textPath), merged into one rectangle along straight stretches. Lines a <text>'s
+/// ancestors declare are painted like the text; a tspan's like that tspan. Position and
+/// thickness come from each character's font.
+fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, layer: enum { under, over }) build_mod.Error!void {
+    const outside = s.decorations.len - @intFromBool(s.text_decoration.any());
+    var seen: std.ArrayList(style_mod.Decorator) = .empty;
+    var first_index: std.ArrayList(usize) = .empty;
+    for (lay.chars) |ch| for (ch.style.decorations, 0..) |d, k| {
+        if (hasDecorator(seen.items, d.style)) continue;
+        try seen.append(b.scratch, d);
+        try first_index.append(b.scratch, k);
+    };
+    for (seen.items, first_index.items) |dec, k| {
+        const paint_style: *const Style = if (k < outside) s else dec.style;
+        const kinds: []const enum { under, over, through } = if (layer == .under) &.{ .under, .over } else &.{.through};
+        for (kinds) |kind| {
+            const on = switch (kind) {
+                .under => dec.lines.underline,
+                .over => dec.lines.overline,
+                .through => dec.lines.line_through,
+            };
+            if (!on) continue;
+            b.pb.reset();
+            // A pending straight stretch: from x0 to x1 at baseline y (unrotated).
+            var pending: ?struct { x0: f32, x1: f32, y: f32, top: f32, h: f32 } = null;
+            for (lay.chars) |ch| {
+                if (ch.hidden or ch.gn == 0 or !hasDecorator(ch.style.decorations, dec.style)) continue;
+                const f = ch.face;
+                const sc = f.scale(ch.style.font_size);
+                const met = f.metrics;
+                const pos: f32 = switch (kind) {
+                    .under => @floatFromInt(met.underline_position),
+                    .over => @floatFromInt(met.ascent),
+                    .through => @floatFromInt(met.strikethrough_position),
+                };
+                const thick_units: f32 = @floatFromInt(if (kind == .through) met.strikethrough_thickness else met.underline_thickness);
+                const h = @max(thick_units, 1) * sc;
+                const top = -pos * sc - h / 2;
+                var w = ch.advance + ch.style.letter_spacing;
+                if (ch.cp == ' ') w += ch.style.word_spacing;
+                const rotated = ch.rotate != null and ch.rotate.? != 0;
+                if (!rotated) {
+                    if (pending) |*p| {
+                        if (@abs(p.x1 - ch.px) < 0.01 and p.y == ch.py and p.top == top and p.h == h) {
+                            p.x1 = ch.px + w;
+                            continue;
+                        }
+                        try decorationRect(b, Matrix.translate(0, p.y), p.x0, p.x1 - p.x0, p.top, p.h);
+                    }
+                    pending = .{ .x0 = ch.px, .x1 = ch.px + w, .y = ch.py, .top = top, .h = h };
+                } else {
+                    if (pending) |p| try decorationRect(b, Matrix.translate(0, p.y), p.x0, p.x1 - p.x0, p.top, p.h);
+                    pending = null;
+                    try decorationRect(b, Matrix.translate(ch.px, ch.py).pre(Matrix.rotate(ch.rotate.?)), 0, w, top, h);
+                }
+            }
+            if (pending) |p| try decorationRect(b, Matrix.translate(0, p.y), p.x0, p.x1 - p.x0, p.top, p.h);
+            if (b.pb.verbs.items.len == 0 or !paint_style.visible) continue;
+            const path = try b.pb.finish(b.alloc(), .nonzero);
+            const pi = try b.d.addPath(path);
+            for (paint_style.paint_order) |item| switch (item) {
+                .fill => if (try b.paintFor(paint_style.fill, paint_style, lay.bbox, el)) |paint| {
+                    try b.d.add(.{ .fill = .{ .path = pi, .paint = paint, .opacity = paint_style.fill_opacity, .transform = m } });
+                },
+                .stroke => if (paint_style.stroke != .none) try b.strokePath(pi, path, paint_style, lay.bbox, el, m),
+                .markers => {},
+            };
+        }
+    }
+}
+
+fn decorationRect(b: *Builder, t: Matrix, x: f32, w: f32, top: f32, h: f32) build_mod.Error!void {
+    const pts = [4]draw.Point{ .{ .x = x, .y = top }, .{ .x = x + w, .y = top }, .{ .x = x + w, .y = top + h }, .{ .x = x, .y = top + h } };
+    try b.pb.moveTo(b.gpa, t.apply(pts[0]));
+    for (pts[1..]) |p| try b.pb.lineTo(b.gpa, t.apply(p));
+    try b.pb.close(b.gpa);
 }
 
 pub fn bbox(b: *Builder, el: u32, s: *const Style) build_mod.Error!?Rect {
