@@ -18,6 +18,13 @@ const svg = @import("svg");
 const compare = @import("compare.zig");
 const FileResolver = @import("resolver.zig").FileResolver;
 
+/// The families of resvg's tests/fonts, in the order its font database loads them.
+pub const resvg_test_fonts = [_][]const u8{
+    "Amiri",                "M PLUS 1p",            "Noto Mono",       "Noto Sans",
+    "Noto Sans Devanagari", "Noto Sans Malayalam",  "Noto Serif",      "Noto Znamenny Musical Notation",
+    "Roboto Flex",          "Sedgwick Ave Display", "Source Sans Pro", "Yellowtail",
+};
+
 pub const Config = struct {
     resvg_suite: ?[]const u8 = null,
     resvg_exe: ?[]const u8 = null,
@@ -235,6 +242,17 @@ pub fn run(env: *Env, cfg: Config) !u8 {
         return 0;
     }
     var status = try loadStatus(env, "svg");
+    if (cfg.resvg and cfg.resvg_suite != null and !cfg.check) {
+        // Text tests are only comparable with resvg's own fonts installed.
+        var missing: std.ArrayList(u8) = .empty;
+        for (resvg_test_fonts) |name| {
+            if (try env.resvg_ctx.fonts.family(name, 400, .normal) == null) {
+                if (missing.items.len > 0) try missing.appendSlice(a, ", ");
+                try missing.appendSlice(a, name);
+            }
+        }
+        if (missing.items.len > 0) try env.out.print("resvg test fonts not installed (crates/resvg/tests/fonts): {s}\n", .{missing.items});
+    }
     var results: std.ArrayList(Result) = .empty;
     var counts = std.EnumArray(Status, usize).initFill(0);
     var timer_total: f32 = 0;
@@ -505,13 +523,22 @@ const page_head =
     \\.tag.wrong { color:var(--bad); }
     \\.imgs { display:flex; flex-wrap:wrap; gap:12px; margin:8px 0; }
     \\figure { margin:0; }
-    \\figure img { display:block; max-width:min(320px, 100%); image-rendering:pixelated;
+    \\figure img { display:block; max-width:min(var(--thumb, 320px), 100%); image-rendering:pixelated; cursor:zoom-in;
     \\  background: repeating-conic-gradient(var(--chk1) 0 25%, var(--chk2) 0 50%) 0 0 / 16px 16px; border:1px solid var(--line); }
     \\figcaption { font-size:12px; color:var(--muted); }
     \\pre { white-space:pre-wrap; font:12px/1.4 Consolas, monospace; background:var(--bg); padding:8px; border-radius:6px; margin:6px 0; max-height:160px; overflow:auto; }
     \\.actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
     \\.actions input { flex:1; min-width:180px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); }
     \\#count { color:var(--muted); }
+    \\.viewer { position:fixed; inset:0; z-index:10; background:rgba(0,0,0,.88); display:none; flex-direction:column; }
+    \\.viewer.open { display:flex; }
+    \\.viewer .bar { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:8px 16px; color:#fff; background:rgba(0,0,0,.5); }
+    \\.viewer .bar h2 { font:14px Consolas, monospace; margin:0; flex:1; min-width:200px; word-break:break-all; }
+    \\.viewer .bar button[aria-pressed=true] { background:var(--accent); color:#fff; border-color:var(--accent); }
+    \\.viewer .stage { flex:1; overflow:auto; display:flex; flex-wrap:wrap; gap:16px; padding:16px; align-content:flex-start; justify-content:center; }
+    \\.viewer figure img { max-width:none; cursor:default; }
+    \\.viewer.fit figure img { max-width:calc((100vw - 32px - 16px * var(--n)) / var(--n)); max-height:calc(100vh - 110px); }
+    \\.viewer figcaption { color:#ccc; }
     \\select, input[type=number] { padding:3px 6px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; }
     \\details.legend { margin:12px 16px 0; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 12px; }
     \\details.legend summary { cursor:pointer; font-weight:600; }
@@ -544,6 +571,7 @@ const page_body =
     \\  <label><input type="checkbox" id="undecided" checked> undecided only</label>
     \\  <label>max ref diff <input type="number" id="maxdiff" value="100" min="0" max="100" step="0.5" style="width:5em">%</label>
     \\  <label>suite <select id="suite"><option value="">all</option><option value="own/">own</option><option value="resvg/">resvg suite</option></select></label>
+    \\  <label>image size <select id="thumb"><option value="320">small</option><option value="480">medium</option><option value="800">large</option><option value="100000">full</option></select></label>
     \\  <input type="search" id="q" placeholder="filter by id">
     \\  <button id="bulk">Mark shown as correct</button>
     \\  <button id="save" class="primary">Download decisions.json</button>
@@ -552,6 +580,7 @@ const page_body =
     \\  <summary>How to read this page</summary>
     \\  <dl>
     \\    <dt>A row</dt><dd>Our render; then, if approved before, the baseline and the difference from it; then each reference followed by the difference from it.
+    \\      Click any image to see the row full size (keys: &larr;/&rarr; previous/next test, F fit, 1 actual size, 2 double, Esc close); "image size" sets the thumbnails.
     \\      A checkerboard shows transparent areas.</dd>
     \\    <dt>References</dt><dd><b>resvg suite</b>: the PNG shipped with resvg's test, rendered by resvg at 300 px with its Noto test fonts.
     \\      <b>edge</b>: headless Edge (Chromium), light or dark. <b>resvg</b>: resvg.exe, light only; not used for files with <code>light-dark()</code>, <code>color-scheme</code> or <code>prefers-color-scheme</code>, which it can't render. Captured with <code>qwire refs</code>.</dd>
@@ -593,13 +622,53 @@ const page_body =
     \\}
     \\const prefs = (() => { try { return JSON.parse(localStorage.getItem("qwire-review-prefs") || "{}"); } catch (e) { return {}; } })();
     \\function savePrefs() { try { localStorage.setItem("qwire-review-prefs", JSON.stringify(prefs)); } catch (e) {} }
-    \\for (const id of ["view", "qpct", "qssim", "suite"]) { if (prefs[id] != null) document.getElementById(id).value = prefs[id];
+    \\function applyThumb() { document.documentElement.style.setProperty("--thumb", document.getElementById("thumb").value + "px"); }
+    \\document.getElementById("thumb").addEventListener("change", applyThumb);
+    \\for (const id of ["view", "qpct", "qssim", "suite", "thumb"]) { if (prefs[id] != null) document.getElementById(id).value = prefs[id];
     \\  document.getElementById(id).addEventListener("change", () => { prefs[id] = document.getElementById(id).value; savePrefs(); draw(); }); }
     \\const legend = document.getElementById("legend");
     \\if (prefs.legendClosed) legend.open = false;
     \\legend.addEventListener("toggle", () => { prefs.legendClosed = !legend.open; savePrefs(); });
     \\const el = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); Object.assign(e, attrs); for (const k of kids) e.append(k); return e; };
     \\function fig(src, cap) { return el("figure", {}, el("img", { src, loading: "lazy", alt: cap }), el("figcaption", { textContent: cap })); }
+    \\function figures(t) {
+    \\  const out = [];
+    \\  if (t.ours) out.push([t.ours, "ours" + (t.dark ? " (dark)" : "")]);
+    \\  if (t.baseline) out.push([t.baseline, "approved baseline"]);
+    \\  if (t.baselineDiff) out.push([t.baselineDiff, "vs baseline: " + (t.baselineRatio * 100).toFixed(2) + "%"]);
+    \\  for (const r of t.refs) { out.push([r.src, r.name]); if (r.diff) out.push([r.diff, "vs " + r.name + ": " + (r.ratio * 100).toFixed(2) + "%, SSIM " + r.ssim.toFixed(3) + (r.sameSize ? "" : ", size differs")]); }
+    \\  return out;
+    \\}
+    \\const viewer = el("div", { className: "viewer fit" });
+    \\const vTitle = el("h2");
+    \\const vStage = el("div", { className: "stage" });
+    \\let vTest = null, vZoom = "fit";
+    \\const zoomButtons = {};
+    \\for (const [z, label] of [["fit", "Fit"], ["1", "1:1"], ["2", "2\u00d7"]]) zoomButtons[z] = el("button", { textContent: label, onclick: () => setZoom(z) });
+    \\viewer.append(el("div", { className: "bar" }, vTitle,
+    \\  el("button", { textContent: "\u2190 Previous", onclick: () => step(-1) }), el("button", { textContent: "Next \u2192", onclick: () => step(1) }),
+    \\  zoomButtons.fit, zoomButtons["1"], zoomButtons["2"], el("button", { textContent: "Close", onclick: () => closeViewer() })), vStage);
+    \\document.body.append(viewer);
+    \\function sizeImg(img) { if (vZoom === "fit") { img.style.width = ""; } else { img.style.width = (img.naturalWidth * Number(vZoom)) + "px"; } }
+    \\function setZoom(z) { vZoom = z; viewer.classList.toggle("fit", z === "fit"); for (const k in zoomButtons) zoomButtons[k].setAttribute("aria-pressed", k === z ? "true" : "false"); for (const img of vStage.querySelectorAll("img")) sizeImg(img); }
+    \\function showViewer() {
+    \\  const t = vTest;
+    \\  vTitle.textContent = t.id + "  (" + t.status + ")";
+    \\  const figs = figures(t).map(([src, cap]) => { const img = el("img", { src, alt: cap }); img.onload = () => sizeImg(img); return el("figure", {}, img, el("figcaption", { textContent: cap })); });
+    \\  viewer.style.setProperty("--n", Math.max(1, Math.min(figs.length, 3)));
+    \\  vStage.replaceChildren(...figs);
+    \\  setZoom(vZoom);
+    \\}
+    \\function openViewer(t) { vTest = t; viewer.classList.add("open"); showViewer(); }
+    \\function closeViewer() { viewer.classList.remove("open"); }
+    \\function step(d) { const i = current.indexOf(vTest); const j = i + d; if (j >= 0 && j < current.length) { vTest = current[j]; showViewer(); } }
+    \\document.addEventListener("keydown", e => {
+    \\  if (!viewer.classList.contains("open")) return;
+    \\  if (e.key === "Escape") closeViewer(); else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
+    \\  else if (e.key === "f" || e.key === "F") setZoom("fit"); else if (e.key === "1") setZoom("1"); else if (e.key === "2") setZoom("2"); else return;
+    \\  e.preventDefault();
+    \\});
+    \\viewer.addEventListener("click", e => { if (e.target === viewer || e.target === vStage) closeViewer(); });
     \\function card(t) {
     \\  const d = saved.d[t.id];
     \\  const c = el("section", { className: "card" });
@@ -612,10 +681,7 @@ const page_body =
     \\  if (reason && expl.length) h.append(el("span", { className: "tag explained", textContent: "explained by: " + expl.join(", ").replace(/_/g, " ") }));
     \\  c.append(h);
     \\  const imgs = el("div", { className: "imgs" });
-    \\  if (t.ours) imgs.append(fig(t.ours, "ours" + (t.dark ? " (dark)" : "")));
-    \\  if (t.baseline) imgs.append(fig(t.baseline, "approved baseline"));
-    \\  if (t.baselineDiff) imgs.append(fig(t.baselineDiff, "vs baseline: " + (t.baselineRatio * 100).toFixed(2) + "%"));
-    \\  for (const r of t.refs) { imgs.append(fig(r.src, r.name)); if (r.diff) imgs.append(fig(r.diff, "vs " + r.name + ": " + (r.ratio * 100).toFixed(2) + "%, SSIM " + r.ssim.toFixed(3) + (r.sameSize ? "" : ", size differs"))); }
+    \\  for (const [src, cap] of figures(t)) { const f = fig(src, cap); f.querySelector("img").onclick = () => openViewer(t); imgs.append(f); }
     \\  c.append(imgs);
     \\  if (t.err) c.append(el("pre", { textContent: t.err }));
     \\  if (t.diags) c.append(el("pre", { textContent: t.diags.trim() }));
@@ -670,6 +736,7 @@ const page_body =
     \\  document.body.append(a); a.click(); a.remove();
     \\  alert("Saved decisions.json. Apply it with:\n\nzig build run -- approve <path to decisions.json>");
     \\};
+    \\applyThumb();
     \\draw();
     \\</script></body></html>
     \\

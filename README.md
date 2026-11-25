@@ -97,6 +97,9 @@ Workflow:
      unsupported feature, approximation or missing font accounts for;
    - by how far a render is from its reference. You can also bulk-mark what's shown.
 
+   Click a render to see the row full size: arrow keys move between tests, F/1/2 zoom to
+   fit, actual size or double, Esc closes. "Image size" sets the thumbnail size.
+
    Choices are kept in the browser while you work. **Download decisions.json** when done.
 4. `zig build run -- approve path\to\decisions.json` copies approved renders to
    `tests/svg/baselines/` and records Wrong/Reference-wrong notes in `tests/svg/status.json`.
@@ -126,11 +129,12 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Text | `text`/`tspan`, white space as browsers handle it, shaping by DirectWrite (kerning, ligatures, marks), x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, `font-kerning`, per-character fallback through the `font-family` list and then the system (each system substitution reported), stroked text and halos via outlines, text in clip paths | bidi reordering, `textPath`, `textLength`, vertical text, decoration |
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
 
-Against resvg's references (300 px), 1,318 of 1,780 tests are within 1% of pixels. By
+Against resvg's references (300 px), 1,324 of 1,780 tests are within 1% of pixels. By
 category: shapes 128/133, painting 261/314, structure 230/267, paint servers 152/163,
-filters 296/416, text 162/387, masking 89/100. The runner renders the resvg suite with that
-harness's font setup: the generic families map to its Noto test fonts, which must be
-installed (they're in its `tests/fonts`). Some references follow SVG 1.1 or resvg's own
+filters 296/416, text 168/387, masking 89/100. The runner renders the resvg suite with that
+harness's font setup: the generic families map to its test fonts, and fallback goes through
+them before the system's. Install every font in its `tests/fonts`, all weights; the runner
+names the families that are missing. Some references follow SVG 1.1 or resvg's own
 choices where browsers differ. Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size
 of 100×100, and specular lighting brighter than the spec's formula gives. Those are for
 **Reference wrong** on the review page.

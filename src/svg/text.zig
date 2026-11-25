@@ -168,7 +168,6 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
 
     // Fonts and glyphs.
     var face_cache: std.AutoHashMapUnmanaged(usize, *font.Face) = .empty;
-    var reported: std.AutoHashMapUnmanaged(u64, void) = .empty;
     for (chars) |*ch| {
         const st = ch.style;
         if (st.vertical) b.reportOnceText(el, "vertical", "vertical writing-mode is not supported yet; drawn horizontally");
@@ -190,20 +189,22 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             }
         }
         if (!face.has(ch.cp) and ch.cp != ' ') {
-            const key = @as(u64, ch.cp) << 32 | @as(u64, @truncate(@intFromPtr(base) >> 4));
-            if (try b.fonts.faceFor(base, ch.cp, st.font_weight, st.font_style)) |sub| {
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(ch.cp, &buf) catch 0;
+            if (try b.fonts.faceFor(base, ch.cp, st.font_weight, st.font_style, st.lang)) |sub| {
                 face = sub;
-                if (!reported.contains(key)) {
-                    try reported.put(b.scratch, key, {});
-                    var buf: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(ch.cp, &buf) catch 0;
+                // Once per document for each font, character and substitute.
+                const key = try std.fmt.allocPrint(b.scratch, "sub|{s}|{d}|{s}", .{ base.family, ch.cp, sub.family });
+                if (!b.reported.contains(key)) {
+                    try b.reported.put(b.scratch, key, {});
                     diag.reportFallback(b.diags, .font_substitution, b.doc.location(ch.el), "'{s}' has no {s} (U+{X:0>4})", .{ base.family, buf[0..n], ch.cp }, "drawn with {s}", .{sub.family});
                 }
-            } else if (!reported.contains(key)) {
-                try reported.put(b.scratch, key, {});
-                var buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(ch.cp, &buf) catch 0;
-                diag.reportFallback(b.diags, .missing_font, b.doc.location(ch.el), "no installed font has {s} (U+{X:0>4})", .{ buf[0..n], ch.cp }, "drawn as a missing-glyph box", .{});
+            } else {
+                const key = try std.fmt.allocPrint(b.scratch, "missing|{d}", .{ch.cp});
+                if (!b.reported.contains(key)) {
+                    try b.reported.put(b.scratch, key, {});
+                    diag.reportFallback(b.diags, .missing_font, b.doc.location(ch.el), "no installed font has {s} (U+{X:0>4})", .{ buf[0..n], ch.cp }, "drawn as a missing-glyph box", .{});
+                }
             }
         }
         ch.face = face;
@@ -233,7 +234,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             } else try units.append(b.scratch, @intCast(ch.cp));
         }
         const st = run[0].style;
-        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning });
+        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning, .locale = st.lang });
         const base: u32 = @intCast(glyphs.items.len);
         try glyphs.appendSlice(b.scratch, shaped.glyphs);
         try advances.appendSlice(b.scratch, shaped.advances);

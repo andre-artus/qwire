@@ -68,6 +68,8 @@ pub const Style = struct {
     scheme: css.ColorScheme = .light,
     visible: bool = true,
     font_family: []const []const u8 = &.{},
+    /// xml:lang / lang (inherited): the language, for font fallback and shaping.
+    lang: []const u8 = "",
     font_size: f32 = 16,
     font_weight: u16 = 400,
     font_style: font.Style = .normal,
@@ -279,6 +281,7 @@ pub const Styler = struct {
         var s = Style.inheritFrom(parent);
         const d = try self.declare(el);
         s.vars = try css.Variables.derive(self.arena, parent.vars, d.custom, .{});
+        if (self.doc.xmlAttr(el, "lang") orelse self.doc.attr(el, "lang")) |l| s.lang = attrs.trim(l);
 
         // Winners per property (last declaration wins); shorthands expand in place.
         var win: [@typeInfo(Property).@"enum".field_names.len]?Source = @splat(null);

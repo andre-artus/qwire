@@ -41,6 +41,9 @@ pub const Options = struct {
     generic: GenericFamilies = .{},
     /// The family used when none of a font-family list is installed.
     default_family: []const u8 = "Times New Roman",
+    /// Families tried, in order, before the system fallback when a font lacks a character
+    /// (substitutions from them are still reported). Families not installed are skipped.
+    fallback: []const []const u8 = &.{},
 };
 
 /// A resolved font: one face of one family, at a weight and style.
@@ -180,8 +183,19 @@ pub const Fonts = struct {
 
     /// A face that has `cp`, starting from `base` (returned if it has it). Null if no
     /// installed font has the character.
-    pub fn faceFor(self: *Fonts, base: *Face, cp: u21, weight: u16, style: Style) Error!?*Face {
+    /// `locale` (BCP 47, e.g. "ja") steers the system fallback to the right regional glyph
+    /// forms; null means en-us.
+    pub fn faceFor(self: *Fonts, base: *Face, cp: u21, weight: u16, style: Style, locale: ?[]const u8) Error!?*Face {
         if (base.has(cp)) return base;
+        for (self.options.fallback) |name| {
+            const f = try self.family(name, weight, style) orelse continue;
+            if (f.has(cp)) return f;
+        }
+        var wlocale: ?[:0]u16 = null;
+        defer if (wlocale) |w| self.gpa.free(w);
+        if (locale) |l| if (l.len > 0) {
+            wlocale = try win.base.wide(self.gpa, l);
+        };
         var buf: [2]u16 = undefined;
         const n: u32 = if (cp >= 0x10000) blk: {
             const v = cp - 0x10000;
@@ -195,6 +209,7 @@ pub const Fonts = struct {
         const wfam = try win.base.wide(self.gpa, base.family);
         defer self.gpa.free(wfam);
         var src = dw.TextAnalysisSource.init(buf[0..n]);
+        if (wlocale) |w| src.locale = w;
         AcquireSRWLockExclusive(&self.lock);
         defer ReleaseSRWLockExclusive(&self.lock);
         const m = try self.fallback.map(&src, 0, n, self.collection, wfam, weight, styleValue(style));
@@ -241,6 +256,8 @@ const FaceKeyContext = struct {
 };
 
 pub const ShapeOptions = struct {
+    /// BCP 47 language (xml:lang), for language-specific shaping; null means en-us.
+    locale: ?[]const u8 = null,
     kerning: bool = true,
     /// Standard and contextual ligatures (CSS turns them off when letter-spacing is set).
     ligatures: bool = true,
@@ -290,7 +307,13 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
     var all_glyphs: std.ArrayList(u16) = .empty;
     var all_advances: std.ArrayList(f32) = .empty;
     var all_offsets: std.ArrayList(win.d2d.GlyphOffset) = .empty;
-    const locale = win.L("en-us");
+    var locale_buf: ?[:0]u16 = null;
+    defer if (locale_buf) |w| fonts.gpa.free(w);
+    if (options.locale) |l| if (l.len > 0) {
+        locale_buf = try win.base.wide(fonts.gpa, l);
+    };
+    const locale: [*:0]const u16 = if (locale_buf) |w| w.ptr else win.L("en-us");
+    source.locale = locale;
     for (runs.items) |run| {
         const t = text[run.start..][0..run.len];
         const n: u32 = run.len;
@@ -442,7 +465,7 @@ test "find installed fonts and fall back per character" {
     try std.testing.expect(try fonts.family("No Such Font Family", 400, .normal) == null);
     // Arial lacks ∠ (fonts.md); the fallback finds a font that has it.
     try std.testing.expect(!arial.has(0x2220));
-    const sub = (try fonts.faceFor(arial, 0x2220, 400, .normal)).?;
+    const sub = (try fonts.faceFor(arial, 0x2220, 400, .normal, null)).?;
     try std.testing.expect(sub.has(0x2220));
     try std.testing.expect(!std.mem.eql(u8, sub.family, "Arial"));
 
@@ -461,7 +484,7 @@ test "fallback for a symbol in a bold face" {
     try std.testing.expect(!cambria.has(0x2218)); // ∘
     // DirectWrite picks Cambria Math, which reports the family name "Cambria": the face must
     // be used as returned, not looked up again by name (that gives Cambria Bold, without ∘).
-    const sub = (try fonts.faceFor(cambria, 0x2218, 700, .normal)).?;
+    const sub = (try fonts.faceFor(cambria, 0x2218, 700, .normal, null)).?;
     try std.testing.expect(sub.has(0x2218));
 }
 

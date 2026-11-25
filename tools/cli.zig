@@ -239,13 +239,17 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
     defer ctx.deinit();
     // resvg's harness (crates/resvg/tests/integration/main.rs) maps the generic families to
     // its test fonts; install them (crates/resvg/tests/fonts) for comparable text.
-    var resvg_ctx = try svg.Context.init(gpa, .{ .generic = .{
-        .serif = "Noto Serif",
-        .sans_serif = "Noto Sans",
-        .monospace = "Noto Mono",
-        .cursive = "Yellowtail",
-        .fantasy = "Sedgwick Ave Display",
-    } });
+    var resvg_ctx = try svg.Context.init(gpa, .{
+        .generic = .{
+            .serif = "Noto Serif",
+            .sans_serif = "Noto Sans",
+            .monospace = "Noto Mono",
+            .cursive = "Yellowtail",
+            .fantasy = "Sedgwick Ave Display",
+        },
+        // resvg falls back through its test fonts (in their file order) before anything else.
+        .fallback = &runner.resvg_test_fonts,
+    });
     defer resvg_ctx.deinit();
     var renderer = try draw.Renderer.init(.{});
     defer renderer.deinit();
