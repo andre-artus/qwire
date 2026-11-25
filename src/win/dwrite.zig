@@ -153,7 +153,9 @@ pub const Font = extern struct {
         GetWeight: *const fn (Self) callconv(.winapi) u32, // 4
         GetStretch: *const fn (Self) callconv(.winapi) u32, // 5
         GetStyle: *const fn (Self) callconv(.winapi) u32, // 6
-        _p7: [5]Pad, // 7 IsSymbolFont .. 11 GetMetrics
+        _p7: [3]Pad, // 7 IsSymbolFont, 8 GetFaceNames, 9 GetInformationalStrings
+        GetSimulations: *const fn (Self) callconv(.winapi) u32, // 10
+        _p11: Pad, // 11 GetMetrics
         HasCharacter: *const fn (Self, u32, *BOOL) callconv(.winapi) HRESULT, // 12
         CreateFontFace: *const fn (Self, *?*FontFace) callconv(.winapi) HRESULT, // 13
     },
@@ -167,6 +169,10 @@ pub const Font = extern struct {
     }
     pub fn style(self: *Font) u32 {
         return self.vtbl.GetStyle(self);
+    }
+    /// DWRITE_FONT_SIMULATIONS: 1 = bold, 2 = oblique (synthesised by DirectWrite).
+    pub fn simulations(self: *Font) u32 {
+        return self.vtbl.GetSimulations(self);
     }
     pub fn hasCharacter(self: *Font, cp: u32) bool {
         var b: BOOL = 0;

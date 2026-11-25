@@ -6,6 +6,7 @@
 //!   qwire run [--check] [--filter TEXT] [--own] [--resvg [DIR]] [--limit N]
 //!   qwire approve decisions.json
 //!   qwire refs [--filter TEXT]
+//!   qwire fonts [FAMILY...]
 
 const std = @import("std");
 const win = @import("win");
@@ -34,6 +35,8 @@ const usage =
     \\      zig-out/review/index.html; --check only checks approved baselines (exit 1 on regression)
     \\  qwire approve <decisions.json>          apply decisions saved from the review page
     \\  qwire refs [--filter TEXT]              capture reference renders (Edge, resvg) for tests/svg/own
+    \\  qwire fonts [FAMILY...]                 which weights and styles each family resolves to
+    \\                                          (default: resvg's test fonts)
     \\
     \\Machine-specific paths go in tests/local.json:
     \\  { "resvg_suite": "D:/.../resvg/crates/resvg/tests/tests", "resvg_exe": "D:/.../resvg.exe",
@@ -46,7 +49,9 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     var out_buf: [4096]u8 = undefined;
-    var out_w = std.Io.File.stdout().writer(io, &out_buf);
+    // Streaming, not positional: a positional writer starts at offset 0 even when stdout is
+    // appended to a file (`>>`), overwriting what's there.
+    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_w.interface;
     defer out.flush() catch {};
 
@@ -62,6 +67,7 @@ pub fn main(init: std.process.Init) !u8 {
     const rest = args[2..];
     if (std.mem.eql(u8, cmd, "svg")) return svgCommand(gpa, io, arena, out, rest);
     if (std.mem.eql(u8, cmd, "math")) return mathCommand(gpa, out, rest);
+    if (std.mem.eql(u8, cmd, "fonts")) return fontsCommand(gpa, out, rest);
     if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "approve") or std.mem.eql(u8, cmd, "refs")) {
         return runnerCommand(gpa, io, arena, out, cmd, rest);
     }
@@ -174,6 +180,41 @@ fn svgCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out:
     };
     try out.print("{s}: {d}x{d}, {d:.1} ms (build + draw), {d} diagnostics\n", .{ out_path, px.width, px.height, ms, diags.count() });
     return 0;
+}
+
+/// For each family: installed or not, and the face each CSS weight (and italic) resolves to.
+/// A weight that resolves to another weight's face is synthesised or substituted.
+fn fontsCommand(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !u8 {
+    var ctx = try svg.Context.init(gpa, .{});
+    defer ctx.deinit();
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(gpa);
+    if (args.len == 0) {
+        try list.appendSlice(gpa, &runner.resvg_test_fonts);
+    } else for (args) |a| try list.append(gpa, a);
+    var missing: usize = 0;
+    for (list.items) |name| {
+        const regular = try ctx.fonts.family(name, 400, .normal) orelse {
+            try out.print("{s:<32} not installed\n", .{name});
+            missing += 1;
+            continue;
+        };
+        try out.print("{s:<32} installed as '{s}'; weights:", .{ name, regular.family });
+        var w: u16 = 100;
+        while (w <= 900) : (w += 100) {
+            const f = (try ctx.fonts.family(name, w, .normal)).?;
+            const got = f.font.weight();
+            const fake = f.font.simulations() & 1 != 0;
+            if (fake) {
+                try out.print(" {d}*", .{w});
+            } else if (got == w) try out.print(" {d}", .{w}) else try out.print(" ({d}->{d})", .{ w, got });
+        }
+        const it = (try ctx.fonts.family(name, 400, .italic)).?;
+        const italic = if (it.font.simulations() & 2 != 0) "synthesised" else if (it.font.style() == 2) "yes" else if (it.font.style() == 1) "oblique face" else "none";
+        try out.print("; italic: {s}\n", .{italic});
+    }
+    try out.print("\n(w->x: weight w is drawn with the face of weight x; w*: synthesised bold)\n", .{});
+    return if (missing > 0) 1 else 0;
 }
 
 fn mathCommand(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !u8 {
