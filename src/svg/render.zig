@@ -843,9 +843,9 @@ pub const Builder = struct {
                         error.InvalidReference => fallback(s, u.fallback),
                         else => |x| return x,
                     },
-                    .pattern => {
-                        b.reportOnce(.unsupported, b.loc(target), "pattern", "<pattern> is not supported yet; using the fallback or none", .{});
-                        return fallback(s, u.fallback);
+                    .pattern => return b.pattern(target, bbox) catch |e| switch (e) {
+                        error.InvalidReference => fallback(s, u.fallback),
+                        else => |x| return x,
                     },
                     else => {
                         diag.reportFallback(b.diags, .reference, b.loc(el), "'#{s}' is a <{s}>, not a paint server", .{ u.id, b.doc.localName(target) }, "drawn as none", .{});
@@ -984,6 +984,97 @@ pub const Builder = struct {
         }
         _ = user;
         return .{ .gradient = try b.d.addGradient(g) };
+    }
+
+    /// A <pattern> as a paint: its tile's drawing, placed and repeated (SVG 2 §14.3).
+    fn pattern(b: *Builder, el: u32, bbox: ?Rect) (Error || error{InvalidReference})!?draw.Paint {
+        if (!try b.enter(el)) return error.InvalidReference;
+        defer b.leave(el);
+        const st = try b.styler.originalStyle(el);
+
+        // The tile, in user space (patternUnits) or bounding-box fractions.
+        const obb = if (b.chainAttr(el, "patternUnits")) |u| !std.mem.eql(u8, attrs.trim(u.value), "userSpaceOnUse") else true;
+        var v: [4]f32 = .{ 0, 0, 0, 0 };
+        for ([_][]const u8{ "x", "y", "width", "height" }, 0..) |name, i| {
+            const a = b.chainAttr(el, name) orelse continue;
+            const l = attrs.parseLength(a.value) orelse {
+                diag.report(b.diags, .invalid_value, b.loc(a.el), "invalid {s}=\"{s}\" on <pattern>; using 0", .{ name, a.value });
+                continue;
+            };
+            if (obb) {
+                const frac = if (l.unit == .percent) l.value / 100 else l.value;
+                v[i] = frac;
+            } else v[i] = b.length(l, if (i % 2 == 0) .x else .y, st);
+        }
+        if (obb) {
+            const box = bbox orelse return null;
+            if (!(box.w > 0) or !(box.h > 0)) return null;
+            v = .{ box.x + v[0] * box.w, box.y + v[1] * box.h, v[2] * box.w, v[3] * box.h };
+        }
+        if (!(v[2] > 0) or !(v[3] > 0)) return null; // disables the paint (none)
+
+        var pt: Matrix = .identity;
+        if (b.chainAttr(el, "patternTransform")) |t| {
+            pt = attrs.parseTransform(t.value) orelse blk: {
+                diag.report(b.diags, .invalid_value, b.loc(t.el), "invalid patternTransform; ignored", .{});
+                break :blk .identity;
+            };
+            if (pt.invert() == null) {
+                diag.reportFallback(b.diags, .invalid_value, b.loc(t.el), "patternTransform=\"{s}\" can't be inverted", .{attrs.trim(t.value)}, "ignored", .{});
+                pt = .identity;
+            }
+        }
+        if (st.transform) |css_t| pt = css_t; // the CSS transform property overrides the attribute
+        if (st.transform_origin) |o| if (!pt.isIdentity()) {
+            const ox = b.length(o[0], .x, st);
+            const oy = b.length(o[1], .y, st);
+            pt = Matrix.translate(ox, oy).pre(pt).pre(Matrix.translate(-ox, -oy));
+        };
+
+        // The content's coordinate system within the tile.
+        var content: Matrix = .identity;
+        if (b.chainAttr(el, "viewBox")) |vba| {
+            const vb = attrs.parseViewBox(vba.value) orelse return null;
+            if (vb.w == 0 or vb.h == 0) return null;
+            const ar: attrs.AspectRatio = if (b.chainAttr(el, "preserveAspectRatio")) |a| attrs.parseAspectRatio(a.value) orelse .{} else .{};
+            content = attrs.viewBoxTransform(vb, ar, v[2], v[3]);
+        } else if (b.chainAttr(el, "patternContentUnits")) |u| if (std.mem.eql(u8, attrs.trim(u.value), "objectBoundingBox")) {
+            const box = bbox orelse return null;
+            content = Matrix.scale(box.w, box.h);
+        };
+
+        // The children: of this pattern, or the first in the href chain that has any.
+        var content_el = el;
+        var depth: u32 = 0;
+        while (depth < 32 and !b.hasGraphics(content_el)) : (depth += 1) {
+            const next = b.doc.href(content_el) orelse break;
+            if (b.doc.tag(next) != .pattern or next == el) break;
+            content_el = next;
+        }
+
+        // Render the tile into a command list of its own.
+        const saved = b.d.commands;
+        b.d.commands = .empty;
+        errdefer b.d.commands = saved;
+        const cs = try b.styler.originalStyle(content_el);
+        try b.renderChildren(content_el, cs, content);
+        const cmds = b.d.commands.items;
+        b.d.commands = saved;
+        return .{ .pattern = try b.d.addPattern(.{
+            .width = v[2],
+            .height = v[3],
+            .transform = pt.pre(Matrix.translate(v[0], v[1])),
+            .commands = cmds,
+        }) };
+    }
+
+    fn hasGraphics(b: *Builder, el: u32) bool {
+        var it = b.doc.children(el);
+        while (it.next()) |c| {
+            const t = b.doc.tag(c);
+            if (t != .text_node and !t.isNeverRendered() and t != .unknown) return true;
+        }
+        return false;
     }
 
     fn hasStops(b: *Builder, el: u32) bool {

@@ -100,6 +100,10 @@ const State = struct {
     factory: *d2d.Factory1,
     base: g.Matrix,
     gpa: std.mem.Allocator,
+    /// The commands being played (the drawing's, or a pattern tile's).
+    cmds: []const dr.Command,
+    aux: *Aux = undefined,
+    level: usize = 0,
 
     fn path(s: *State, i: u32) Error!*d2d.Geometry {
         if (s.d.cache.paths[i]) |x| return x;
@@ -167,6 +171,20 @@ const State = struct {
     fn brush(s: *State, paint: dr.Paint, opacity: f32, extra: g.Matrix) Error!*d2d.Brush {
         switch (paint) {
             .solid => |c| return s.dc.createSolidBrush(color(c), opacity),
+            .pattern => |pi| {
+                const pat = s.d.patterns.items[pi];
+                if (!(pat.width > 0) or !(pat.height > 0)) return s.dc.createSolidBrush(.{ .r = 0, .g = 0, .b = 0, .a = 0 }, 0);
+                const rec = try s.aux.get(s.dc, s.level) orelse return s.dc.createSolidBrush(.{ .r = 0, .g = 0, .b = 0, .a = 0 }, 0);
+                // The tile's drawing in pattern space, then repeated by an image brush.
+                var sub = s.*;
+                sub.cmds = pat.commands;
+                sub.base = .identity;
+                const list = try recordRange(&sub, rec, 0, pat.commands.len, s.aux, s.level);
+                defer win.release(list);
+                return s.dc.createImageBrush(list.image(), .{
+                    .source = .{ .left = 0, .top = 0, .right = pat.width, .bottom = pat.height },
+                }, .{ .opacity = opacity, .transform = toD2D(pat.transform.then(extra)) });
+            },
             .gradient => |gi| {
                 const gr = s.d.gradients.items[gi];
                 var stops: [256]d2d.GradientStop = undefined;
@@ -235,7 +253,7 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
 
     var aux: Aux = .{};
     defer aux.deinit();
-    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa };
+    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items };
     try playRange(&s, 0, d.commands.items.len, &aux, 0);
 }
 
@@ -310,10 +328,13 @@ fn recordRange(s: *State, rec: *d2d.DeviceContext, from: usize, to: usize, aux: 
 fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!void {
     const d = s.d;
     const dc = s.dc;
+    const cmds = s.cmds;
+    s.aux = aux;
+    s.level = level;
     var depth: u32 = 0;
     defer while (depth > 0) : (depth -= 1) dc.popLayer();
     var i = from;
-    while (i < to) : (i += 1) switch (d.commands.items[i]) {
+    while (i < to) : (i += 1) switch (cmds[i]) {
         .fill => |f| {
             const geo = try s.path(f.path);
             const b = try s.brush(f.paint, f.opacity, .identity);
@@ -378,7 +399,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             depth -= 1;
         },
         .push_filter => |fg| {
-            const close = @min(matchingPop(d.commands.items, i), to);
+            const close = @min(matchingPop(cmds, i), to);
             defer i = close;
             const rec = try aux.get(dc, level) orelse {
                 // Nested too deep: draw the content unfiltered.
@@ -397,7 +418,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
         },
         .pop_filter => {},
         .push_mask => |mg| {
-            const parts = maskParts(d.commands.items, i);
+            const parts = maskParts(cmds, i);
             const content_end = @min(parts[0], to);
             const close = @min(parts[1], to);
             defer i = close;

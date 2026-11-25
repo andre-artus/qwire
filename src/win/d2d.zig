@@ -55,6 +55,12 @@ pub const BitmapProperties1 = extern struct {
     color_context: ?*anyopaque = null,
 };
 pub const MappedRect = extern struct { pitch: u32, bits: [*]u8 };
+pub const ImageBrushProperties = extern struct {
+    source: RectF,
+    extend_x: u32 = EXTEND_MODE_WRAP,
+    extend_y: u32 = EXTEND_MODE_WRAP,
+    interpolation: u32 = INTERPOLATION_MODE_LINEAR,
+};
 pub const StrokeStyleProperties1 = extern struct {
     start_cap: u32 = CAP_STYLE_FLAT,
     end_cap: u32 = CAP_STYLE_FLAT,
@@ -371,7 +377,9 @@ pub const DeviceContext = extern struct {
         CreateBitmap: *const fn (Self, SizeU, ?*const anyopaque, u32, *const BitmapProperties1, *?*Bitmap1) callconv(.winapi) HRESULT, // 57
         _p58: [5]Pad, // 58 CreateBitmapFromWicBitmap .. 62 CreateBitmapFromDxgiSurface
         CreateEffect: *const fn (Self, *const GUID, *?*Effect) callconv(.winapi) HRESULT, // 63
-        _p64: [3]Pad, // 64 CreateGradientStopCollection, 65 CreateImageBrush, 66 CreateBitmapBrush
+        _p64: Pad, // 64 CreateGradientStopCollection
+        CreateImageBrush: *const fn (Self, *Image, *const ImageBrushProperties, ?*const BrushProperties, *?*Brush) callconv(.winapi) HRESULT, // 65
+        _p66: Pad, // 66 CreateBitmapBrush
         CreateCommandList: *const fn (Self, *?*CommandList) callconv(.winapi) HRESULT, // 67
         _p68: [5]Pad, // 68 IsDxgiFormatSupported .. 72 GetGlyphRunWorldBounds
         GetDevice: *const fn (Self, *?*Device) callconv(.winapi) void, // 73
@@ -476,6 +484,11 @@ pub const DeviceContext = extern struct {
     /// Draws a bitmap into `dest`; `nearest` uses nearest-neighbour sampling.
     pub fn drawBitmap(self: *DeviceContext, b: *Bitmap1, dest: RectF, opacity: f32, nearest: bool) void {
         self.vtbl.DrawBitmap(self, b, &dest, opacity, if (nearest) 0 else 1, null);
+    }
+    pub fn createImageBrush(self: *DeviceContext, img: *Image, props: ImageBrushProperties, bp: BrushProperties) Error!*Brush {
+        var out: ?*Brush = null;
+        try check(self.vtbl.CreateImageBrush(self, img, &props, &bp, &out));
+        return out.?;
     }
     pub fn createEffect(self: *DeviceContext, clsid: *const GUID) Error!*Effect {
         var out: ?*Effect = null;

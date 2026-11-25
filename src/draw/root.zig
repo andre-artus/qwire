@@ -25,6 +25,7 @@ pub const LineCap = drawing.LineCap;
 pub const LineJoin = drawing.LineJoin;
 pub const GlyphRun = drawing.GlyphRun;
 pub const Image = drawing.Image;
+pub const Pattern = drawing.Pattern;
 pub const GlyphOffset = drawing.GlyphOffset;
 pub const Clip = drawing.Clip;
 pub const ClipItem = drawing.ClipItem;

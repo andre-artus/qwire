@@ -294,6 +294,26 @@ test "text is shaped: kerning narrows the line, font-kerning: none turns it off"
     try testing.expect(!f.diags.has(.invalid_value));
 }
 
+test "patterns: user-space tiles repeat, objectBoundingBox tiles follow the shape" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<pattern id='u' patternUnits='userSpaceOnUse' width='4' height='4'>
+        \\  <rect width='2' height='4' fill='red'/><rect x='2' width='2' height='4' fill='blue'/></pattern>
+        \\<pattern id='o' width='0.5' height='1'><rect width='5' height='10' fill='lime'/></pattern>
+        \\<rect width='20' height='10' fill='url(#u)'/>
+        \\<rect y='10' width='20' height='10' fill='url(#o)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 1, 5));
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 3, 5));
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 13, 5)); // repeated every 4
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 2, 15)); // left half of each 10-wide tile
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 7, 15));
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 12, 15));
+}
+
 test "masks: luminance, alpha, region, and under rotation plus scale" {
     var f = try Fixture.init();
     defer f.deinit();

@@ -56,6 +56,8 @@ pub const Paint = union(enum) {
     solid: Color,
     /// Index into `Drawing.gradients`.
     gradient: u32,
+    /// Index into `Drawing.patterns`.
+    pattern: u32,
 };
 
 pub const LineCap = enum(u8) { butt, round, square };
@@ -92,6 +94,17 @@ pub const Image = struct {
     width: u32,
     height: u32,
     pixels: []const u8,
+};
+
+/// A pattern: its tile's drawing, repeated.
+pub const Pattern = struct {
+    /// The tile is (0, 0, width, height) in pattern space; content outside it is cut off.
+    width: f32,
+    height: f32,
+    /// Pattern space to user space (patternTransform and the tile's position).
+    transform: Matrix,
+    /// The tile's drawing, in pattern space.
+    commands: []const Command,
 };
 
 /// A clip: the union of its items, intersected with `parent`'s clip if any (`clip-path` on a
@@ -172,6 +185,7 @@ pub const Drawing = struct {
     images: std.ArrayList(Image) = .empty,
     filters: std.ArrayList(filter.Filter) = .empty,
     masks: std.ArrayList(filter.Mask) = .empty,
+    patterns: std.ArrayList(Pattern) = .empty,
     /// IDWriteFontFace pointers, AddRef'd; released by deinit.
     faces: std.ArrayList(*win.dwrite.FontFace) = .empty,
     /// Device-independent Direct2D resources made by the player, reused across draws.
@@ -208,6 +222,10 @@ pub const Drawing = struct {
     pub fn addClip(self: *Drawing, c: Clip) !u32 {
         try self.clips.append(self.allocator(), c);
         return @intCast(self.clips.items.len - 1);
+    }
+    pub fn addPattern(self: *Drawing, p: Pattern) !u32 {
+        try self.patterns.append(self.allocator(), p);
+        return @intCast(self.patterns.items.len - 1);
     }
     pub fn addMask(self: *Drawing, m: filter.Mask) !u32 {
         try self.masks.append(self.allocator(), m);
