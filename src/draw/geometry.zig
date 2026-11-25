@@ -288,6 +288,9 @@ pub const PathBuilder = struct {
     pub fn reset(self: *PathBuilder) void {
         self.verbs.clearRetainingCapacity();
         self.points.clearRetainingCapacity();
+        // A new path starts at the origin: its first `m` is absolute even though relative.
+        self.start = .{ .x = 0, .y = 0 };
+        self.current = .{ .x = 0, .y = 0 };
         self.open = false;
     }
 

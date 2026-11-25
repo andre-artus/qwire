@@ -485,6 +485,11 @@ test "path data with error recovery" {
     try testing.expect(r2.error_at == null);
     try testing.expect(b.current.eql(.{ .x = 10, .y = 10 }));
 
+    // A reused builder: the next path's leading relative m starts at the origin.
+    b.reset();
+    _ = try parsePath(gpa, "m5 5h1", &b, 1000);
+    try testing.expectEqual(Point{ .x = 5, .y = 5 }, b.points.items[0]);
+
     b.reset();
     const r3 = try parsePath(gpa, "L 10 10", &b, 1000); // must start with M
     try testing.expectEqual(@as(?usize, 0), r3.error_at);

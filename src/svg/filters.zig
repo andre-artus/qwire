@@ -727,10 +727,10 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
                     const ps: Style = if (b.doc.parent(target)) |p| (try b.styler.originalStyle(p)).* else b.styler.initial();
                     try b.renderElement(target, &ps, draw.Matrix.translate(region.x, region.y));
                 } else diag.reportFallback(b.diags, .reference, b.loc(el), "<feImage> refers to '{s}', which doesn't exist", .{href}, "transparent instead", .{});
-            } else if (try b.loadImage(el, href)) |px_in| {
-                var px = px_in;
-                defer px.deinit(b.gpa);
-                try b.placeImage(px, region, b.aspectRatio(el), s.pixelated, .identity);
+            } else if (try b.loadImage(el, href)) |loaded_in| {
+                var loaded = loaded_in;
+                defer loaded.deinit(b.gpa);
+                try b.placeLoaded(&loaded, el, region, b.aspectRatio(el), s.pixelated, .identity);
             }
             const cmds = b.d.commands.items;
             b.d.commands = saved;

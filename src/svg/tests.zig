@@ -247,6 +247,26 @@ test "image from a data URI, with transform-origin" {
     try expectColor(.{ 0, 0, 0, 255 }, px(p, 15, 15)); // rotated about (10,10) onto the white quadrant
 }
 
+test "SVG inside <image>: fitted, clipped by objectBoundingBox; relative m after a shape" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    // A 2:1 SVG (left half red, right half blue) meeting a 20x20 frame: drawn at y 5..15.
+    // Its path starts with a relative m right after a circle; m is still from the origin.
+    const src = head ++
+        "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='0.5' height='1'/></clipPath>" ++
+        "<image width='20' height='20' clip-path='url(#c)' href=\"data:image/svg+xml;utf8," ++
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E" ++
+        "%3Ccircle cx='30' cy='10' r='1'/%3E%3Cpath d='m0 0h20v20h-20z' fill='red'/%3E" ++
+        "%3Crect x='20' width='20' height='20' fill='blue'/%3E%3C/svg%3E\"/></svg>";
+    var p = try f.render(src, .{});
+    defer p.deinit(gpa);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 5, 10));
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 5, 2)); // letterboxed
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 15, 10)); // blue half clipped away
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "gradient href: geometry only from the same kind; clipPath transform outside objectBoundingBox" {
     var f = try Fixture.init();
     defer f.deinit();

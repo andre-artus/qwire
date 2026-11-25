@@ -70,7 +70,7 @@ pub fn build(doc: *const Document, gpa: std.mem.Allocator, fonts: *font.Fonts, w
     };
     defer b.pb.deinit(gpa);
     const initial = styler.initial();
-    try b.renderRoot(doc.root, &initial);
+    try b.renderRoot(doc.root, &initial, .identity);
     return d;
 }
 
@@ -115,6 +115,8 @@ pub const Builder = struct {
     /// Elements being instantiated (use, markers, clip paths, gradients): cycle detection.
     active: std.AutoHashMapUnmanaged(u32, void) = .empty,
     use_instances: u32 = 0,
+    /// SVG documents inside <image> nest this deep at most (an image of itself recurses).
+    image_depth: u32 = 0,
     reported: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn alloc(b: *Builder) std.mem.Allocator {
@@ -199,7 +201,7 @@ pub const Builder = struct {
         if (b.cancel) |c| if (c.load(.monotonic)) return error.Canceled;
     }
 
-    fn renderRoot(b: *Builder, root: u32, initial: *const Style) Error!void {
+    fn renderRoot(b: *Builder, root: u32, initial: *const Style, outer: Matrix) Error!void {
         if (!b.passesConditions(root)) return;
         const s = try b.styler.compute(root, initial);
         if (!s.display) return;
@@ -214,7 +216,7 @@ pub const Builder = struct {
             } else diag.report(b.diags, .invalid_value, b.loc(root), "invalid viewBox=\"{s}\"; ignored", .{v});
         }
         // SVG 2: the root's transform applies in the parent's space, outside the viewBox.
-        m = b.transformAttr(root, &s).pre(m);
+        m = outer.pre(b.transformAttr(root, &s).pre(m));
         const grouped = try b.pushGroup(root, &s, m);
         try b.renderChildren(root, &s, m);
         if (grouped) try b.d.add(.pop);
@@ -530,31 +532,103 @@ pub const Builder = struct {
 
     fn renderImage(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
         const href = attrs.trim(b.doc.attr(el, "href") orelse return);
-        var px = try b.loadImage(el, href) orelse return;
-        defer px.deinit(b.gpa);
-        const iw: f32 = @floatFromInt(px.width);
-        const ih: f32 = @floatFromInt(px.height);
-        const x = b.lengthAttr(el, "x", .x, s, 0);
-        const y = b.lengthAttr(el, "y", .y, s, 0);
+        var loaded = try b.loadImage(el, href) orelse return;
+        defer loaded.deinit(b.gpa);
+        const frame = b.imageFrame(el, s, loaded.size());
+        if (!(frame.w > 0) or !(frame.h > 0) or !s.visible) return;
+        try b.placeLoaded(&loaded, el, frame, b.aspectRatio(el), s.pixelated, m);
+    }
+
+    /// The rectangle an <image> occupies: x, y, width, height, with an auto width or height
+    /// following the image's intrinsic size and aspect ratio (SVG 2).
+    fn imageFrame(b: *Builder, el: u32, s: *const Style, intrinsic: [2]f32) Rect {
+        const iw = intrinsic[0];
+        const ih = intrinsic[1];
         const has_w = b.doc.attr(el, "width") != null;
         const has_h = b.doc.attr(el, "height") != null;
         var w = b.lengthAttr(el, "width", .x, s, iw);
         var h = b.lengthAttr(el, "height", .y, s, ih);
-        // SVG 2: width/height auto keep the image's aspect ratio.
         if (has_w and !has_h) h = w * ih / iw;
         if (has_h and !has_w) w = h * iw / ih;
-        if (!(w > 0) or !(h > 0) or !s.visible) return;
-        try b.placeImage(px, .{ .x = x, .y = y, .w = w, .h = h }, b.aspectRatio(el), s.pixelated, m);
+        return .{ .x = b.lengthAttr(el, "x", .x, s, 0), .y = b.lengthAttr(el, "y", .y, s, 0), .w = w, .h = h };
     }
 
-    /// Decodes the image `href` refers to (a data URI, or a file through the host's
-    /// resolver), or reports why it can't. The caller frees the pixels with `b.gpa`.
-    pub fn loadImage(b: *Builder, el: u32, href: []const u8) Error!?win.wic.Pixels {
-        if (href.len == 0) return null;
-        const wic = b.wic orelse {
-            b.reportOnce(.host, b.loc(el), "no-wic", "images can't be decoded: WIC is unavailable (COM not initialised?); not rendered", .{});
-            return null;
+    /// The bounding box of an <image>: its frame (loading the image only for an auto size).
+    fn imageBBox(b: *Builder, el: u32, s: *const Style) Error!?Rect {
+        if (b.doc.attr(el, "width") != null and b.doc.attr(el, "height") != null)
+            return b.imageFrame(el, s, .{ 0, 0 });
+        const href = attrs.trim(b.doc.attr(el, "href") orelse return null);
+        var loaded = try b.loadImage(el, href) orelse return null;
+        defer loaded.deinit(b.gpa);
+        return b.imageFrame(el, s, loaded.size());
+    }
+
+    pub const Loaded = union(enum) {
+        raster: win.wic.Pixels,
+        /// A parsed SVG document (its own arena).
+        svg: document.Document,
+
+        pub fn deinit(l: *Loaded, gpa: std.mem.Allocator) void {
+            switch (l.*) {
+                .raster => |*p| p.deinit(gpa),
+                .svg => |*d| d.deinit(),
+            }
+        }
+        pub fn size(l: *const Loaded) [2]f32 {
+            return switch (l.*) {
+                .raster => |p| .{ @floatFromInt(p.width), @floatFromInt(p.height) },
+                .svg => |*d| intrinsicSize(d),
+            };
+        }
+    };
+
+    /// Draws a loaded image into `frame` (user space) with preserveAspectRatio.
+    pub fn placeLoaded(b: *Builder, l: *Loaded, el: u32, frame: Rect, ar: attrs.AspectRatio, nearest: bool, m: Matrix) Error!void {
+        switch (l.*) {
+            .raster => |px| try b.placeImage(px, frame, ar, nearest, m),
+            .svg => |*doc| try b.placeSvg(doc, el, frame, ar, m),
+        }
+    }
+
+    /// An SVG document as an image: built into this drawing by a builder of its own (same
+    /// fonts, theme and resolver), its intrinsic size fitted into the frame, clipped to it.
+    fn placeSvg(b: *Builder, doc: *const Document, el: u32, frame: Rect, ar: attrs.AspectRatio, m: Matrix) Error!void {
+        const size = intrinsicSize(doc);
+        if (!(frame.w > 0) or !(frame.h > 0) or !(size[0] > 0) or !(size[1] > 0)) return;
+        var scratch: std.heap.ArenaAllocator = .init(b.gpa);
+        defer scratch.deinit();
+        var styler = try style_mod.Styler.init(doc, b.gpa, scratch.allocator(), b.styler.theme, size, b.diags);
+        defer styler.deinit();
+        var sub: Builder = .{
+            .doc = doc,
+            .gpa = b.gpa,
+            .styler = &styler,
+            .fonts = b.fonts,
+            .d = b.d,
+            .scratch = scratch.allocator(),
+            .diags = b.diags,
+            .cancel = b.cancel,
+            .viewport = size,
+            .initial_viewport = size,
+            .wic = b.wic,
+            .resolver = b.resolver,
+            .image_depth = b.image_depth + 1,
         };
+        defer sub.pb.deinit(b.gpa);
+        const fit = attrs.viewBoxTransform(.{ .x = 0, .y = 0, .w = size[0], .h = size[1] }, ar, frame.w, frame.h);
+        const outer = m.pre(Matrix.translate(frame.x, frame.y)).pre(fit);
+        const clip = try b.rectClip(frame);
+        try b.d.add(.{ .push = .{ .clip = clip, .transform = m } });
+        const initial = styler.initial();
+        try sub.renderRoot(doc.root, &initial, outer);
+        try b.d.add(.pop);
+        _ = el;
+    }
+
+    /// Loads the image `href` refers to (a data URI, or a file through the host's resolver):
+    /// a raster image decoded by WIC, or an SVG document. Null (reported) if it can't be.
+    pub fn loadImage(b: *Builder, el: u32, href: []const u8) Error!?Loaded {
+        if (href.len == 0) return null;
         var owned: ?[]u8 = null;
         defer if (owned) |o| b.gpa.free(o);
         var bytes: []const u8 = undefined;
@@ -564,10 +638,6 @@ pub const Builder = struct {
                 return null;
             };
             const meta = href[5..comma];
-            if (std.ascii.findIgnoreCase(meta, "svg") != null) {
-                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
-                return null;
-            }
             const payload = href[comma + 1 ..];
             if (std.ascii.endsWithIgnoreCase(meta, ";base64")) {
                 // Base64 with any whitespace removed.
@@ -588,8 +658,14 @@ pub const Builder = struct {
                     return null;
                 };
                 bytes = out;
-            } else bytes = payload;
+            } else bytes = try percentDecode(b.scratch, payload);
         } else {
+            // As in browsers, an SVG used as an image loads nothing external (this also ends
+            // an image that refers to its own file).
+            if (b.image_depth > 0) {
+                diag.reportFallback(b.diags, .host, b.loc(el), "external image '{s}' inside an SVG image", .{href}, "not loaded (SVG images load nothing external)", .{});
+                return null;
+            }
             const r = b.resolver orelse {
                 diag.reportFallback(b.diags, .host, b.loc(el), "external image '{s}'", .{href}, "not loaded (the host gave no resolver)", .{});
                 return null;
@@ -598,16 +674,42 @@ pub const Builder = struct {
                 diag.reportFallback(b.diags, .reference, b.loc(el), "image '{s}' couldn't be loaded", .{href}, "not rendered", .{});
                 return null;
             };
-            if (std.ascii.endsWithIgnoreCase(href, ".svg") or std.ascii.endsWithIgnoreCase(href, ".svgz")) {
-                b.reportOnce(.unsupported, b.loc(el), "image-svg", "SVG inside <image> is not supported yet; not rendered", .{});
-                return null;
-            }
             bytes = owned.?;
         }
-        return wic.decode(b.gpa, bytes, 64 * 1024 * 1024) catch |e| {
-            diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image can't be decoded ({t})", .{e}, "not rendered", .{});
+        // svgz: gzip-compressed SVG.
+        if (bytes.len > 10 and bytes[0] == 0x1f and bytes[1] == 0x8b) {
+            var in: std.Io.Reader = .fixed(bytes);
+            var gz: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
+            bytes = gz.reader.allocRemaining(b.scratch, .limited(b.doc.limits.max_bytes)) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image is gzip-compressed but can't be decompressed ({t})", .{e}, "not rendered", .{});
+                    return null;
+                },
+            };
+        }
+        if (looksLikeSvg(bytes)) {
+            if (b.image_depth >= 4) {
+                diag.reportFallback(b.diags, .limit, b.loc(el), "SVG images nested more than 4 deep (an image of itself?)", .{}, "not rendered", .{});
+                return null;
+            }
+            const doc = document.Document.parse(b.gpa, bytes, .{ .limits = b.doc.limits, .diagnostics = b.diags }) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image '{s}' is not a valid SVG document", .{if (href.len > 60) href[0..60] else href}, "not rendered", .{});
+                    return null;
+                },
+            };
+            return .{ .svg = doc };
+        }
+        const wic = b.wic orelse {
+            b.reportOnce(.host, b.loc(el), "no-wic", "images can't be decoded: WIC is unavailable (COM not initialised?); not rendered", .{});
             return null;
         };
+        return .{ .raster = wic.decode(b.gpa, bytes, 64 * 1024 * 1024) catch |e| {
+            diag.reportFallback(b.diags, .invalid_value, b.loc(el), "image can't be decoded ({t})", .{e}, "not rendered", .{});
+            return null;
+        } };
     }
 
     /// Draws decoded pixels into `frame` (user space) with preserveAspectRatio, clipped to
@@ -1128,6 +1230,7 @@ pub const Builder = struct {
                 return r.transform(off.pre(b.transformAttr(target, &ts)));
             },
             .text => return text.bbox(b, el, s),
+            .image => return b.imageBBox(el, s),
             else => return null,
         }
     }
@@ -1274,6 +1377,32 @@ fn parseAngle(s: []const u8) ?f32 {
     if (std.mem.eql(u8, unit, "grad")) return v * 0.9;
     if (std.mem.eql(u8, unit, "turn")) return v * 360;
     return null;
+}
+
+/// Whether bytes look like an SVG/XML document rather than a raster image.
+fn looksLikeSvg(bytes: []const u8) bool {
+    var s = bytes;
+    if (std.mem.startsWith(u8, s, "\xEF\xBB\xBF")) s = s[3..];
+    s = std.mem.trimStart(u8, s, " \t\r\n");
+    return std.mem.startsWith(u8, s, "<");
+}
+
+/// %XX escapes in a non-base64 data URI.
+fn percentDecode(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |v| {
+                try out.append(a, v);
+                i += 2;
+                continue;
+            } else |_| {}
+        }
+        try out.append(a, s[i]);
+    }
+    return out.items;
 }
 
 fn vertexAngle(v: Builder.Vertex) f32 {
