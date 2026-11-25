@@ -7,7 +7,7 @@
 //! `textPath` puts glyphs along a path: each glyph's midpoint at its distance along the path,
 //! rotated to the tangent there; glyphs off either end aren't drawn (SVG 2 §11.8).
 //!
-//! Not yet: bidirectional reordering, vertical text, `textLength`, textPath
+//! Not yet: bidirectional reordering, vertical text, textPath
 //! `method="stretch"`. Each is reported when it occurs.
 
 const std = @import("std");
@@ -48,6 +48,12 @@ const Char = struct {
     gn: u32 = 0,
     /// The cluster's advance (0 for characters inside a cluster).
     advance: f32 = 0,
+    /// textLength: spacing added after this character, and the horizontal scale of its
+    /// glyphs (lengthAdjust="spacingAndGlyphs"; `advance` is already scaled).
+    extra: f32 = 0,
+    stretch: f32 = 1,
+    /// Sized by a textLength already (an inner one wins over an ancestor's).
+    sized: bool = false,
     px: f32 = 0,
     py: f32 = 0,
     /// Vertical shift from baseline alignment, already in py.
@@ -122,6 +128,14 @@ const PosLists = struct {
     rotate: []const f32 = &.{},
 };
 
+/// An element's textLength: its characters [start, end) span `length`.
+const LengthAdjust = struct {
+    start: usize,
+    end: usize,
+    length: f32,
+    glyphs: bool,
+};
+
 const Layout = struct {
     chars: []Char,
     glyphs: []const u16,
@@ -146,6 +160,8 @@ const Collector = struct {
     after_space: bool = true,
     truncated: bool = false,
     paths: std.ArrayList(TextPath) = .empty,
+    /// textLength ranges, innermost first.
+    lengths: std.ArrayList(LengthAdjust) = .empty,
     current_path: ?u16 = null,
     path_start_pending: bool = false,
 
@@ -196,6 +212,7 @@ const Collector = struct {
         }
         const end = c.chars.items.len;
         c.lists.items[list_index].end = end;
+        try c.textLength(el, s, start, end);
         // Positioning attributes of this element (resolved with its own style); a textPath
         // has none.
         if (b.doc.tag(el) == .textPath) return;
@@ -210,8 +227,24 @@ const Collector = struct {
                 break :blk &.{};
             };
         }
-        if (b.doc.attr(el, "textLength") != null)
-            b.reportOnceText(el, "textLength", "textLength is not supported yet; text drawn at its natural length");
+    }
+
+    fn textLength(c: *Collector, el: u32, s: *const Style, start: usize, end: usize) build_mod.Error!void {
+        const b = c.b;
+        const v = b.doc.attr(el, "textLength") orelse return;
+        const l = attrs.parseLength(v) orelse {
+            diag.report(b.diags, .invalid_value, b.doc.location(el), "invalid textLength=\"{s}\"; ignored", .{v});
+            return;
+        };
+        if (l.value < 0) {
+            diag.report(b.diags, .invalid_value, b.doc.location(el), "negative textLength=\"{s}\"; ignored", .{v});
+            return;
+        }
+        const adjust = attrs.trim(b.doc.attr(el, "lengthAdjust") orelse "spacing");
+        const glyphs = std.mem.eql(u8, adjust, "spacingAndGlyphs");
+        if (!glyphs and !std.mem.eql(u8, adjust, "spacing"))
+            diag.report(b.diags, .invalid_value, b.doc.location(el), "invalid lengthAdjust=\"{s}\"; using spacing", .{adjust});
+        if (end > start) try c.lengths.append(b.scratch, .{ .start = start, .end = end, .length = b.length(l, .x, s), .glyphs = glyphs });
     }
 
     /// The geometry of a textPath: its `path` attribute (SVG 2) or the shape `href` refers
@@ -504,6 +537,39 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         r = e;
     }
 
+    // textLength: spacing spreads the difference over the gaps between clusters;
+    // spacingAndGlyphs scales the clusters' advances (and their glyphs, when drawn).
+    for (c.lengths.items) |la| {
+        if (la.start >= chars.len) continue;
+        const range = chars[la.start..@min(la.end, chars.len)];
+        var advances_sum: f32 = 0;
+        var spacing: f32 = 0;
+        var n: usize = 0;
+        for (range) |ch| if (ch.gn > 0 and !ch.sized) {
+            advances_sum += ch.advance;
+            spacing += ch.extra + ch.style.letter_spacing + (if (ch.cp == ' ') ch.style.word_spacing else 0);
+            n += 1;
+        };
+        if (n == 0) continue;
+        if (la.glyphs) {
+            if (!(advances_sum > 0)) continue;
+            const k = @max(la.length - spacing, 0) / advances_sum;
+            if (!(k >= 0.001)) continue; // glyphs squeezed to nothing: left as they are
+            for (range) |*ch| if (ch.gn > 0 and !ch.sized) {
+                ch.advance *= k;
+                ch.stretch *= k;
+            };
+        } else if (n > 1) {
+            const gap = (la.length - advances_sum - spacing) / @as(f32, @floatFromInt(n - 1));
+            var k: usize = 0;
+            for (range) |*ch| if (ch.gn > 0 and !ch.sized) {
+                k += 1;
+                if (k < n) ch.extra += gap;
+            };
+        }
+        for (range) |*ch| ch.sized = true;
+    }
+
     // Positions and chunks. Along a textPath, x is the distance along the path and y the
     // offset across it; chunks are finished (anchored, and mapped onto their path) as they
     // close, so text after a textPath can continue from where the path text ended.
@@ -544,7 +610,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         ch.py = y + baselineShift(ch, root_style);
         ch.chunk = chunk;
         // letter-spacing applies per cluster (typographic character unit).
-        if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing;
+        if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing + ch.extra;
         if (ch.cp == ' ') x += ch.style.word_spacing;
     }
     if (chars.len > 0) _ = finishChunk(chars[chunk_start..], paths);
@@ -651,7 +717,7 @@ fn runEnd(chars: []const Char, i: usize) usize {
     while (j < chars.len) : (j += 1) {
         const a = chars[j - 1];
         const c = chars[j];
-        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden) break;
+        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden or c.stretch != a.stretch) break;
         if (c.rotate != null and c.rotate.? != 0) break;
     }
     return j;
@@ -697,11 +763,12 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
                 const src = ch.g0 + q;
                 glyph_ids[gi] = lay.glyphs[src];
                 offsets[gi] = lay.offsets[src];
-                var adv = lay.advances[src];
+                // In user space, then into the run's space (scaled by its stretch).
+                var adv = lay.advances[src] * ch.stretch;
                 if (q + 1 == ch.gn) {
                     if (next_px) |np| adv = np - x;
                 }
-                advances[gi] = adv;
+                advances[gi] = adv / ch.stretch;
                 x += adv;
                 gi += 1;
             }
@@ -712,6 +779,10 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
             tm = m.pre(Matrix.translate(origin.x, origin.y)).pre(Matrix.rotate(r));
             origin = .{ .x = 0, .y = 0 };
         };
+        if (run[0].stretch != 1) {
+            tm = tm.pre(Matrix.translate(origin.x, origin.y)).pre(Matrix.scale(run[0].stretch, 1));
+            origin = .{ .x = 0, .y = 0 };
+        }
         for (st.paint_order) |item| switch (item) {
             .fill => if (try b.paintFor(st.fill, st, lay.bbox, el, m)) |user_paint| {
                 const paint = try b.localPaint(user_paint, m, tm);
@@ -777,7 +848,7 @@ fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, la
                 const thick_units: f32 = @floatFromInt(if (kind == .through) met.strikethrough_thickness else met.underline_thickness);
                 const h = @max(thick_units, 1) * sc;
                 const top = -pos * sc - h / 2;
-                var w = ch.advance + ch.style.letter_spacing;
+                var w = ch.advance + ch.style.letter_spacing + ch.extra;
                 if (ch.cp == ' ') w += ch.style.word_spacing;
                 const rotated = ch.rotate != null and ch.rotate.? != 0;
                 if (!rotated) {
@@ -830,6 +901,7 @@ pub fn outlinePath(b: *Builder, el: u32, s: *const Style) build_mod.Error!?u32 {
         if (ch.cp == ' ' or ch.gn == 0 or ch.hidden or !ch.style.visible) continue;
         var m = Matrix.translate(ch.px, ch.py);
         if (ch.rotate) |r| m = m.pre(Matrix.rotate(r));
+        if (ch.stretch != 1) m = m.pre(Matrix.scale(ch.stretch, 1));
         const g = lay.glyphs[ch.g0..][0..ch.gn];
         const adv = lay.advances[ch.g0..][0..ch.gn];
         const off = lay.offsets[ch.g0..][0..ch.gn];

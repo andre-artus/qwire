@@ -363,6 +363,40 @@ test "text is shaped: kerning narrows the line, font-kerning: none turns it off"
     try testing.expect(!f.diags.has(.invalid_value));
 }
 
+test "textLength: spacing and spacingAndGlyphs reach the length; an inner one wins" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Each line should end at x = 10 + 150 = 160; the third's outer 30 is ignored.
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='200' height='90'>
+        \\<text x='10' y='25' font-family='Arial' font-size='20' textLength='150'>HHHH</text>
+        \\<text x='10' y='55' font-family='Arial' font-size='20' textLength='150' lengthAdjust='spacingAndGlyphs'>HHHH</text>
+        \\<text x='10' y='85' font-family='Arial' font-size='20' textLength='30'><tspan textLength='150'>HHHH</tspan></text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    const extent = struct {
+        fn scan(pm: svg.Pixmap, y0: usize, y1: usize) [2]usize {
+            var lo: usize = pm.width;
+            var hi: usize = 0;
+            for (y0..y1) |y| for (0..pm.width) |x| {
+                if (pm.data[(y * pm.width + x) * 4 + 3] > 128) {
+                    lo = @min(lo, x);
+                    hi = @max(hi, x);
+                }
+            };
+            return .{ lo, hi };
+        }
+    }.scan;
+    // H has side bearings of about 1.5 px at 20 px, unscaled for spacing.
+    for ([_]usize{ 5, 35, 65 }) |y0| {
+        const e = extent(p, y0, y0 + 25);
+        try testing.expect(e[0] >= 10 and e[0] <= 14);
+        try testing.expect(e[1] >= 155 and e[1] <= 160);
+    }
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "textPath: glyphs follow the path, text off its end isn't drawn" {
     var f = try Fixture.init();
     defer f.deinit();
