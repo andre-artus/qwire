@@ -689,7 +689,12 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
                         .px = c.posX(c.num(l, "pointsAtX", 0)),
                         .py = c.posY(c.num(l, "pointsAtY", 0)),
                         .pz = c.lenX(c.num(l, "pointsAtZ", 0)),
-                        .exponent = c.num(l, "specularExponent", 1),
+                        // Negative focus isn't meaningful (Direct2D takes 0..200): the default,
+                        // as resvg does.
+                        .exponent = blk: {
+                            const v = c.num(l, "specularExponent", 1);
+                            break :blk if (v < 0) 1 else @min(v, 200);
+                        },
                         .cone = cone,
                     } };
                     break;

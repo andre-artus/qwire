@@ -548,11 +548,27 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 try playRange(s, i + 1, close, aux, level);
                 continue;
             };
-            // Record the content (device space) into a command list...
-            const list = try recordRange(s, rec, i + 1, close, aux, level);
+            // The filter works in the filtered element's user space. Under rotation or skew
+            // its regions aren't device rectangles, so it runs in that space scaled to device
+            // resolution (`fs`), and the result is drawn through the rest (`rest`).
+            const full = fg.transform.then(s.base);
+            var fs = full;
+            var rest: g.Matrix = .identity;
+            var fsub = s.*;
+            if (@abs(full.b) > 1e-6 or @abs(full.c) > 1e-6) aligned: {
+                const sx = @sqrt(full.a * full.a + full.b * full.b);
+                const sy = @sqrt(full.c * full.c + full.d * full.d);
+                const user = fg.transform.invert() orelse break :aligned;
+                if (!(sx > 0) or !(sy > 0)) break :aligned;
+                fs = g.Matrix.scale(sx, sy);
+                rest = full.pre(g.Matrix.scale(1 / sx, 1 / sy));
+                fsub.base = user.then(fs);
+            }
+            // Record the content (in that space) into a command list...
+            const list = try recordRange(&fsub, rec, i + 1, close, aux, level);
             defer win.release(list);
             // ...and draw it through the filter's effect graph.
-            var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = fg.transform.then(s.base) };
+            var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = fs };
             defer graph.release();
             // feImage drawings, recorded in device space like the content.
             const flt = &d.filters.items[fg.filter];
@@ -562,15 +578,15 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             for (flt.primitives, 0..) |p, k| {
                 if (k >= images.len) break;
                 if (p.op != .image) continue;
-                var sub = s.*;
+                var sub = fsub;
                 sub.cmds = p.op.image.commands;
-                sub.base = fg.transform.then(s.base); // the filtered element's user space
+                sub.base = fs; // the filtered element's user space
                 const il = try recordRange(&sub, rec, 0, p.op.image.commands.len, aux, level);
                 image_lists[k] = il;
                 images[k] = il.image();
             }
             const output = try graph.build(flt, list.image(), &images);
-            dc.setTransform(.identity);
+            dc.setTransform(toD2D(rest));
             dc.drawImage(output);
         },
         .pop_filter => {},

@@ -130,9 +130,9 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
 | Fonts | installed fonts, font files the host brings (`Context.Options.font_files`, found first), family aliases, `text-rendering` (`geometricPrecision` draws plain outlines; `auto` follows `BuildOptions.outline_text`, off by default: hinted like browsers) | |
 
-Against resvg's references (300 px), 1,606 of 1,780 tests are within 1% of pixels. By
+Against resvg's references (300 px), 1,633 of 1,780 tests are within 1% of pixels. By
 category: shapes 128/133, painting 299/314, structure 250/267, paint servers 153/163,
-filters 358/416, text 321/387, masking 97/100. The runner renders the resvg suite with that
+filters 385/416, text 321/387, masking 97/100. The runner renders the resvg suite with that
 harness's font setup: its own font files (`tests/fonts`, next to the suite) are loaded
 privately and found before installed fonts, the generic families map to them, fallback goes
 through them before the system's, and glyphs are drawn as plain outlines, as resvg draws
@@ -141,8 +141,10 @@ same names and lists the missing ones. Our own suite keeps DirectWrite's usual (
 text, which is what Edge draws. Some references follow SVG 1.1 or resvg's own
 choices where browsers differ. Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size
 of 100×100, `medium` font size as 12 px (browsers use 16 px), textPath `side="right"` ignored (we follow
-SVG 2, as Firefox does), `unicode-bidi: bidi-override` ignored, horizontal punctuation forms in vertical text, and specular lighting brighter
-than the spec's formula gives. Those are for
+SVG 2, as Firefox does), `unicode-bidi: bidi-override` ignored, horizontal punctuation forms in vertical text, light source positions not mapped by
+`primitiveUnits="objectBoundingBox"`, feConvolveMatrix `bias` added where the image is
+transparent and `divisor="0"` as an error (the spec uses the default), feOffset by whole
+pixels, and an out-of-range `specularExponent` as an error. Those are for
 **Reference wrong** on the review page.
 
 **Milestone 4 (math):** not started; the RichEdit spike comes first (math requirements §3).

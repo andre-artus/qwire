@@ -571,6 +571,7 @@ pub const Effect = extern struct {
 
 /// Built-in effect CLSIDs (d2d1effects.h).
 pub const CLSID = struct {
+    pub const UnPremultiply = GUID.parse("fb9ac489-ad8d-41ed-9999-bb6347d110f7");
     pub const GaussianBlur = GUID.parse("1feb6d69-2fe6-4ac9-8c58-1d7f93e7a6a5");
     pub const DirectionalBlur = GUID.parse("174319a6-58e9-49b2-bb63-caf2c811a3db");
     pub const Flood = GUID.parse("61c23c20-ae69-4d8e-94cf-50078df638f2");

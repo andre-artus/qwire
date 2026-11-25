@@ -579,6 +579,26 @@ test "CSS filter functions and chains" {
     try expectColor(.{ 255, 0, 0, 255 }, px(p, 5, 15)); // invalid (no unit): ignored
 }
 
+test "filters: arithmetic coefficients by input; transfer functions on transparent pixels" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Left: k2 (for `in`, a blue flood) alone gives blue, whatever in2 is. Right: on a
+    // transparent pixel, alpha 0.5 and red 1 (the colour must survive the alpha change).
+    var p = try f.render(head ++
+        \\<filter id='a' color-interpolation-filters='sRGB' x='0' y='0' width='1' height='1'>
+        \\<feFlood flood-color='blue'/><feComposite operator='arithmetic' in2='SourceGraphic' k2='1'/></filter>
+        \\<filter id='t' color-interpolation-filters='sRGB' x='0' y='0' width='1' height='1'>
+        \\<feComponentTransfer><feFuncR type='table' tableValues='1 1'/><feFuncA type='linear' slope='0' intercept='0.5'/></feComponentTransfer></filter>
+        \\<rect width='10' height='20' fill='lime' filter='url(#a)'/>
+        \\<rect x='10' width='10' height='20' fill-opacity='0' filter='url(#t)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 5, 10));
+    const c = px(p, 15, 10);
+    try testing.expect(c[0] > 240 and c[3] > 100 and c[3] < 156);
+}
+
 test "filters: flood, offset, composite, blur and an empty filter" {
     var f = try Fixture.init();
     defer f.deinit();

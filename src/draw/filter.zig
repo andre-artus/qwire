@@ -225,7 +225,9 @@ pub const Graph = struct {
 
     /// `images[i]` is the recorded drawing of primitive i when it's an feImage.
     pub fn build(self: *Graph, f: *const Filter, raw_source: *d2d.Image, images: []const ?*d2d.Image) Error!*d2d.Image {
-        const source = try self.pad(raw_source, f.region);
+        // The source graphic is clipped to the filter region (the spec's offscreen is that
+        // size): primitives near its edge see transparency beyond it.
+        const source = try self.crop(try self.pad(raw_source, f.region), f.region);
         var results: std.ArrayList(Result) = .empty;
         defer results.deinit(self.gpa);
         var alpha: ?*d2d.Image = null;
@@ -284,7 +286,9 @@ pub const Graph = struct {
                         const e = try self.effect(&d2d.CLSID.ArithmeticComposite);
                         e.setInput(0, b); // destination
                         e.setInput(1, a); // source
-                        try e.set(0, d2d.Vector4{ .x = o.k[0], .y = o.k[1], .z = o.k[2], .w = o.k[3] });
+                        // Direct2D: k1*A*B + k2*A + k3*B + k4 with A input 0 (here `in2`): so
+                        // SVG's k2 (for `in`) and k3 (for `in2`) trade places.
+                        try e.set(0, d2d.Vector4{ .x = o.k[0], .y = o.k[2], .z = o.k[1], .w = o.k[3] });
                         try e.set(1, @as(i32, 1)); // clamp
                         break :blk try self.out(e);
                     }
@@ -313,9 +317,12 @@ pub const Graph = struct {
                 .color_matrix => |o| try self.colorMatrix(try ctx.get(o.in), o.m),
                 .transfer => |o| blk: {
                     var cur = try ctx.get(o.in);
-                    for (o.funcs, 0..) |func, ch| {
+                    // One effect per channel, alpha first: with alpha still 0 the colour
+                    // channels' results would be lost to premultiplication.
+                    for ([_]u2{ 3, 0, 1, 2 }) |ch| {
+                        const func = o.funcs[ch];
                         if (func == .identity) continue;
-                        cur = try self.transfer(cur, @intCast(ch), func);
+                        cur = try self.transfer(cur, ch, func);
                     }
                     break :blk cur;
                 },
@@ -324,12 +331,28 @@ pub const Graph = struct {
                     const rx = o.rx * self.scaleX();
                     const ry = o.ry * self.scaleY();
                     if (!(rx > 0) or !(ry > 0)) break :blk in;
-                    const e = try self.effect(&d2d.CLSID.Morphology);
-                    e.setInput(0, in);
-                    try e.set(0, @as(u32, if (o.dilate) 1 else 0));
-                    try e.set(1, @as(u32, @intFromFloat(std.math.clamp(@round(rx * 2) + 1, 1, 100))));
-                    try e.set(2, @as(u32, @intFromFloat(std.math.clamp(@round(ry * 2) + 1, 1, 100))));
-                    break :blk try self.out(e);
+                    // Direct2D's kernel is at most 100 pixels wide: larger ones are made of
+                    // passes (kernels of w1 and w2 make one of w1 + w2 - 1). Beyond the
+                    // region's size a larger radius changes nothing.
+                    const r = p.region.transform(self.m);
+                    var ext_x: u32 = @intFromFloat(@min(@round(rx * 2), @ceil(r.w * 2) + 2));
+                    var ext_y: u32 = @intFromFloat(@min(@round(ry * 2), @ceil(r.h * 2) + 2));
+                    var cur = in;
+                    while (true) {
+                        const wx = @min(ext_x, 98);
+                        const wy = @min(ext_y, 98);
+                        const e = try self.effect(&d2d.CLSID.Morphology);
+                        e.setInput(0, cur);
+                        try e.set(0, @as(u32, if (o.dilate) 1 else 0));
+                        // (@min with 98 narrows the type: the property must be a u32.)
+                        try e.set(1, @as(u32, wx) + 1);
+                        try e.set(2, @as(u32, wy) + 1);
+                        cur = try self.out(e);
+                        ext_x -= wx;
+                        ext_y -= wy;
+                        if (ext_x == 0 and ext_y == 0) break;
+                    }
+                    break :blk cur;
                 },
                 .tile => |o| blk: {
                     const in = try ctx.get(o.in);
@@ -378,16 +401,15 @@ pub const Graph = struct {
                     e.setInput(0, try ctx.get(o.in));
                     try e.set(2, o.order_x);
                     try e.set(3, o.order_y);
-                    // SVG's kernel is applied rotated by 180° (true convolution).
-                    const k = try self.gpa.alloc(f32, o.kernel.len);
-                    defer self.gpa.free(k);
-                    for (o.kernel, 0..) |v, i| k[o.kernel.len - 1 - i] = v;
-                    try e.setSlice(4, k);
+                    // Both apply the kernel rotated by 180° (true convolution).
+                    try e.setSlice(4, o.kernel);
                     try e.set(5, o.divisor);
                     try e.set(6, o.bias);
                     try e.set(7, d2d.Vector2{
-                        .x = @as(f32, @floatFromInt(o.target_x)) - @as(f32, @floatFromInt(o.order_x / 2)),
-                        .y = @as(f32, @floatFromInt(o.target_y)) - @as(f32, @floatFromInt(o.order_y / 2)),
+                        // Direct2D centres the kernel on its middle, between pixels for an even
+                        // size; SVG puts the target pixel there.
+                        .x = @as(f32, @floatFromInt(o.order_x - 1)) / 2 - @as(f32, @floatFromInt(o.target_x)),
+                        .y = @as(f32, @floatFromInt(o.order_y - 1)) / 2 - @as(f32, @floatFromInt(o.target_y)),
                     });
                     try e.set(8, @as(i32, @intFromBool(o.preserve_alpha)));
                     try e.set(9, @as(u32, if (o.wrap) 1 else 0));
@@ -554,7 +576,13 @@ pub const Graph = struct {
             },
         };
         e.setInput(0, in);
-        return self.out(e);
+        const lit = try self.out(e);
+        if (!o.specular) return lit;
+        // Direct2D's specular result is straight alpha (alpha the largest channel); SVG's
+        // values are premultiplied as they stand. UnPremultiply reinterprets them so.
+        const u = try self.effect(&d2d.CLSID.UnPremultiply);
+        u.setInput(0, lit);
+        return self.out(u);
     }
 };
 
