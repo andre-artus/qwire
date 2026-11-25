@@ -101,7 +101,8 @@ pub const Env = struct {
     repo_abs: []const u8,
 };
 
-const review_dir = "zig-out/review";
+/// Where `run` writes renders, diffs and index.html (--out), and `approve` reads them.
+pub var review_dir: []const u8 = "zig-out/review";
 
 fn exists(io: std.Io, path: []const u8) bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
@@ -164,6 +165,19 @@ fn listTests(env: *Env, cfg: Config) ![]Test {
         if (cfg.limit) |l| if (filtered.items.len >= l) break;
     }
     return filtered.items;
+}
+
+/// tests/resvg-edge.txt: resvg suite tests also compared with Edge (ids without "resvg/").
+fn resvgEdgeList(env: *Env) !std.StringHashMapUnmanaged(void) {
+    const a = env.arena;
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    const src = std.Io.Dir.cwd().readFileAlloc(env.io, "tests/resvg-edge.txt", a, .limited(1 << 20)) catch return set;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw[0 .. std.mem.indexOfScalar(u8, raw, '#') orelse raw.len], " \t\r");
+        if (line.len > 0) try set.put(a, line, {});
+    }
+    return set;
 }
 
 /// The test names in resvg's integration/render.rs (next to the suite), or null if it can't
@@ -333,7 +347,9 @@ pub fn run(env: *Env, cfg: Config) !u8 {
         return if (counts.get(.regression) + counts.get(.err) > 0) 1 else 0;
     }
     try writeReviewPage(env, results.items);
-    try env.out.print("review page: {s}/{s}/index.html\n", .{ env.repo_abs, review_dir });
+    if (std.fs.path.isAbsolute(review_dir)) {
+        try env.out.print("review page: {s}/index.html\n", .{review_dir});
+    } else try env.out.print("review page: {s}/{s}/index.html\n", .{ env.repo_abs, review_dir });
     return 0;
 }
 
@@ -419,8 +435,22 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
     for (cands.items) |cand| {
         var ref_px = readPng(env, cand.path) orelse continue;
         defer ref_px.deinit(env.gpa);
+        // Like for like: a reference of another size is compared with ours rendered at that
+        // size, and Edge (which hints text) with our hinted text.
+        const is_edge = std.mem.eql(u8, cand.name, "edge");
+        var other: ?draw.Pixmap = null;
+        defer if (other) |*o| o.deinit(env.gpa);
+        if (ref_px.width != pix.width or ref_px.height != pix.height or (is_edge and t.suite == .resvg)) {
+            other = svg.renderToPixels(env.gpa, if (t.suite == .resvg) env.resvg_ctx else env.ctx, env.renderer, &doc, .{
+                .theme = .{ .color_scheme = if (t.dark) .dark else .light },
+                .width = ref_px.width,
+                .height = ref_px.height,
+                .outline_text = t.suite == .resvg and !is_edge,
+                .resolver = files.resolver(),
+            }) catch null;
+        }
         var diff: ?draw.Pixmap = null;
-        const c = try compare.compare(env.gpa, pix, ref_px, 32, &diff);
+        const c = try compare.compare(env.gpa, other orelse pix, ref_px, 32, &diff);
         defer if (diff) |*d| d.deinit(env.gpa);
         try refs.append(a, .{
             .name = cand.name,
@@ -532,7 +562,7 @@ fn writeReviewPage(env: *Env, results: []const Result) !void {
     }
     try w.print("];\nconst PASSED = {d};\n</script>\n", .{passed});
     try w.writeAll(page_body);
-    try writeFile(env, review_dir ++ "/index.html", aw.written());
+    try writeFile(env, try std.fmt.allocPrint(env.arena, "{s}/index.html", .{review_dir}), aw.written());
 }
 
 const page_head =
@@ -849,9 +879,16 @@ pub fn approve(env: *Env, path: []const u8) !u8 {
 
 pub fn captureReferences(env: *Env, cfg: Config) !u8 {
     const a = env.arena;
-    var c = cfg;
-    c.resvg = false; // the resvg suite brings its own references
-    const tests = try listTests(env, c);
+    // The resvg suite brings its own references; Edge is captured only for the tests listed
+    // in tests/resvg-edge.txt (see there).
+    const all = try listTests(env, cfg);
+    const edge_list = try resvgEdgeList(env);
+    var picked: std.ArrayList(Test) = .empty;
+    for (all) |t| {
+        if (t.suite == .resvg and !edge_list.contains(t.id["resvg/".len..])) continue;
+        try picked.append(a, t);
+    }
+    const tests = picked.items;
     const edge = cfg.edge orelse "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
     const have_edge = exists(env.io, edge);
     const have_resvg = if (cfg.resvg_exe) |r| exists(env.io, r) else false;
@@ -868,7 +905,39 @@ pub fn captureReferences(env: *Env, cfg: Config) !u8 {
         doc.deinit();
         const w: u32 = @intFromFloat(@max(1, @ceil(size[0])));
         const h: u32 = @intFromFloat(@max(1, @ceil(size[1])));
-        const abs_file = try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, t.file });
+        const abs_file = if (std.fs.path.isAbsolute(t.file)) t.file else try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, t.file });
+        if (have_edge and t.suite == .resvg) {
+            // Headless Edge lays pages out at least ~500 px wide: the SVG goes in an iframe at
+            // its own size, zoomed by a whole factor to at least that (the runner renders
+            // ours at the same size to compare).
+            const k: u32 = @max(1, (500 + w - 1) / w);
+            const wrap_rel = try std.fmt.allocPrint(a, "zig-out/edge-wrap/{s}.html", .{t.id});
+            try std.Io.Dir.cwd().createDirPath(env.io, parentDir(wrap_rel));
+            const html = try std.fmt.allocPrint(a,
+                \\<!doctype html><meta charset="utf-8"><style>html,body{{margin:0;overflow:hidden;background:transparent}}
+                \\iframe{{border:0;display:block;width:{d}px;height:{d}px;zoom:{d}}}</style><iframe src="{s}"></iframe>
+            , .{ w, h, k, try fileUrl(a, env.repo_abs, abs_file) });
+            try writeFile(env, wrap_rel, html);
+            const out_rel = try std.fmt.allocPrint(a, "tests/svg/references/{s}.edge.png", .{t.id});
+            try std.Io.Dir.cwd().createDirPath(env.io, parentDir(out_rel));
+            const ok = runTool(env, &.{
+                edge,
+                "--headless",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "--no-first-run",
+                "--force-device-scale-factor=1",
+                "--default-background-color=00000000",
+                "--allow-file-access-from-files",
+                try std.fmt.allocPrint(a, "--user-data-dir={s}", .{profile}),
+                try std.fmt.allocPrint(a, "--window-size={d},{d}", .{ w * k, h * k }),
+                try std.fmt.allocPrint(a, "--screenshot={s}/{s}", .{ env.repo_abs, out_rel }),
+                "--blink-settings=preferredColorScheme=1",
+                try fileUrl(a, env.repo_abs, try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, wrap_rel })),
+            });
+            if (ok) made += 1 else failed += 1;
+            continue;
+        }
         if (have_edge) {
             const out_rel = try std.fmt.allocPrint(a, "tests/svg/references/{s}.edge.png", .{t.id});
             try std.Io.Dir.cwd().createDirPath(env.io, parentDir(out_rel));

@@ -30,11 +30,13 @@ const usage =
     \\      --var name=value         a host custom property, e.g. --var accent=#4493f8
     \\      --gpu                    render on the GPU instead of WARP
     \\  qwire math <formula> <out.png> [--font NAME] [--size N]
-    \\  qwire run [--check] [--filter TEXT] [--own] [--resvg [DIR]] [--limit N]
-    \\      render the test corpus, compare with baselines and references, write
-    \\      zig-out/review/index.html; --check only checks approved baselines (exit 1 on regression)
-    \\  qwire approve <decisions.json>          apply decisions saved from the review page
-    \\  qwire refs [--filter TEXT]              capture reference renders (Edge, resvg) for tests/svg/own
+    \\  qwire run [--check] [--filter TEXT] [--own] [--resvg [DIR]] [--limit N] [--out DIR]
+    \\      render the test corpus (run it from the repository), compare with baselines and
+    \\      references, write DIR/index.html (default zig-out/review); --check only checks
+    \\      approved baselines (exit 1 on regression)
+    \\  qwire approve <decisions.json> [--out DIR]   apply decisions saved from the review page
+    \\  qwire refs [--filter TEXT] [--resvg]    capture references: Edge and resvg for tests/svg/own,
+    \\                                          Edge for the resvg tests in tests/resvg-edge.txt
     \\  qwire fonts [FAMILY...]                 which weights and styles each family resolves to
     \\                                          (default: resvg's test fonts)
     \\
@@ -277,6 +279,9 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
         } else if (std.mem.eql(u8, a, "--filter") and i + 1 < args.len) {
             i += 1;
             cfg.filter = args[i];
+        } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
+            i += 1;
+            runner.review_dir = args[i];
         } else if (std.mem.eql(u8, a, "--limit") and i + 1 < args.len) {
             i += 1;
             cfg.limit = std.fmt.parseInt(usize, args[i], 10) catch null;

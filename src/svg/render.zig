@@ -228,6 +228,10 @@ pub const Builder = struct {
         if (!b.passesConditions(root)) return;
         const s = try b.styler.compute(root, initial);
         if (!s.display) return;
+        // A width or height of zero disables rendering (negative ones are errors, ignored).
+        for ([_][]const u8{ "width", "height" }) |name| {
+            if (b.doc.attr(root, name)) |v| if (attrs.parseLength(v)) |l| if (l.value == 0) return;
+        }
         const size = b.viewport;
         var m: Matrix = .identity;
         if (b.doc.attr(root, "viewBox")) |v| {
