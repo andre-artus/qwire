@@ -71,11 +71,16 @@ pub const Fonts = struct {
     factory: *dw.Factory2,
     collection: *dw.FontCollection,
     fallback: *dw.FontFallback,
+    analyzer: *dw.TextAnalyzer,
     options: Options,
     lock: SRWLock = .{},
     arena: std.heap.ArenaAllocator,
     /// Lower-cased requested family + weight + style → face (null: not installed).
     faces: std.HashMapUnmanaged(FaceKey, ?*Face, FaceKeyContext, 80) = .empty,
+    /// Faces chosen by the system fallback, keyed by their IDWriteFontFace. (They're used as
+    /// returned: looking them up again by family name can give another face. Cambria Math,
+    /// for one, reports the family name "Cambria".)
+    fallback_faces: std.AutoHashMapUnmanaged(usize, *Face) = .empty,
 
     pub const Error = dw.Error || error{OutOfMemory};
 
@@ -87,13 +92,19 @@ pub const Fonts = struct {
         const collection = try factory.systemFontCollection();
         errdefer win.release(collection);
         const fallback = try factory.systemFontFallback();
-        return .{ .gpa = gpa, .factory = factory, .collection = collection, .fallback = fallback, .options = options, .arena = .init(gpa) };
+        errdefer win.release(fallback);
+        const analyzer = try factory.createTextAnalyzer();
+        return .{ .gpa = gpa, .factory = factory, .collection = collection, .fallback = fallback, .analyzer = analyzer, .options = options, .arena = .init(gpa) };
     }
 
     pub fn deinit(self: *Fonts) void {
         var it = self.faces.valueIterator();
         while (it.next()) |v| if (v.*) |f| releaseFace(f);
+        var it2 = self.fallback_faces.valueIterator();
+        while (it2.next()) |v| releaseFace(v.*);
+        self.fallback_faces.deinit(self.gpa);
         self.faces.deinit(self.gpa);
+        win.release(self.analyzer);
         win.release(self.fallback);
         win.release(self.collection);
         win.release(self.factory);
@@ -183,21 +194,28 @@ pub const Fonts = struct {
         };
         const wfam = try win.base.wide(self.gpa, base.family);
         defer self.gpa.free(wfam);
-        const name = blk: {
-            var src = dw.TextAnalysisSource.init(buf[0..n]);
-            AcquireSRWLockExclusive(&self.lock);
-            defer ReleaseSRWLockExclusive(&self.lock);
-            const m = try self.fallback.map(&src, 0, n, self.collection, wfam, weight, styleValue(style));
-            const font = m.font orelse return null;
-            defer win.release(font);
-            if (!font.hasCharacter(cp)) return null;
-            const fam = try font.family();
-            defer win.release(fam);
-            break :blk try fam.name(self.gpa);
+        var src = dw.TextAnalysisSource.init(buf[0..n]);
+        AcquireSRWLockExclusive(&self.lock);
+        defer ReleaseSRWLockExclusive(&self.lock);
+        const m = try self.fallback.map(&src, 0, n, self.collection, wfam, weight, styleValue(style));
+        const font = m.font orelse return null;
+        if (!font.hasCharacter(cp)) {
+            win.release(font);
+            return null;
+        }
+        const probe = font.createFace() catch |e| {
+            win.release(font);
+            return e;
         };
-        defer self.gpa.free(name);
-        const f = try self.family(name, weight, style) orelse return null;
-        return if (f.has(cp)) f else null;
+        const key = @intFromPtr(probe);
+        win.release(probe); // DirectWrite caches faces: the key stays valid while we hold one
+        if (self.fallback_faces.get(key)) |f| {
+            win.release(font);
+            return f;
+        }
+        const f = try self.makeFace(font);
+        try self.fallback_faces.put(self.gpa, key, f);
+        return f;
     }
 };
 
@@ -221,6 +239,99 @@ const FaceKeyContext = struct {
         return a.weight == b.weight and a.style == b.style and std.mem.eql(u8, a.family, b.family);
     }
 };
+
+pub const ShapeOptions = struct {
+    kerning: bool = true,
+    /// Standard and contextual ligatures (CSS turns them off when letter-spacing is set).
+    ligatures: bool = true,
+    rtl: bool = false,
+};
+
+/// Shaped text: glyphs with their advances and offsets (DIPs at the given size), and for each
+/// UTF-16 unit of the input, the index of the first glyph of the cluster it belongs to.
+pub const Shaped = struct {
+    glyphs: []u16,
+    advances: []f32,
+    offsets: []win.d2d.GlyphOffset,
+    clusters: []u32,
+};
+
+/// Shapes `text` in one face with DirectWrite (script itemization, kerning, ligatures, mark
+/// positioning). Results are allocated in `arena`.
+pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: []const u16, size: f32, options: ShapeOptions) (dw.Error || error{OutOfMemory})!Shaped {
+    var out: Shaped = .{ .glyphs = &.{}, .advances = &.{}, .offsets = &.{}, .clusters = try arena.alloc(u32, text.len) };
+    if (text.len == 0) return out;
+
+    // Script runs.
+    var runs: std.ArrayList(dw.TextAnalysisSink.Run) = .empty;
+    defer runs.deinit(fonts.gpa);
+    var source = dw.TextAnalysisSource.init(text);
+    var sink: dw.TextAnalysisSink = .{ .runs = &runs, .gpa = &fonts.gpa };
+    if (!win.base.succeeded(fonts.analyzer.vtbl.AnalyzeScript(fonts.analyzer, &source, 0, @intCast(text.len), &sink)) or sink.failed or runs.items.len == 0) {
+        runs.clearRetainingCapacity();
+        try runs.append(fonts.gpa, .{ .start = 0, .len = @intCast(text.len), .analysis = .{} });
+    }
+
+    var feature_list: [4]dw.FontFeature = undefined;
+    var nf: u32 = 0;
+    if (!options.kerning) {
+        feature_list[nf] = .{ .tag = dw.featureTag("kern"), .parameter = 0 };
+        nf += 1;
+    }
+    if (!options.ligatures) {
+        inline for (.{ "liga", "clig", "dlig" }) |t| {
+            feature_list[nf] = .{ .tag = dw.featureTag(t), .parameter = 0 };
+            nf += 1;
+        }
+    }
+    const tf: dw.TypographicFeatures = .{ .features = &feature_list, .count = nf };
+    const tf_ptrs = [_]*const dw.TypographicFeatures{&tf};
+
+    var all_glyphs: std.ArrayList(u16) = .empty;
+    var all_advances: std.ArrayList(f32) = .empty;
+    var all_offsets: std.ArrayList(win.d2d.GlyphOffset) = .empty;
+    const locale = win.L("en-us");
+    for (runs.items) |run| {
+        const t = text[run.start..][0..run.len];
+        const n: u32 = run.len;
+        const cmap = try fonts.gpa.alloc(u16, n);
+        defer fonts.gpa.free(cmap);
+        const tprops = try fonts.gpa.alloc(u16, n);
+        defer fonts.gpa.free(tprops);
+        var max: u32 = n * 3 / 2 + 16;
+        var gids: []u16 = &.{};
+        var gprops: []u16 = &.{};
+        defer fonts.gpa.free(gids);
+        defer fonts.gpa.free(gprops);
+        var count: u32 = 0;
+        const range_len = [_]u32{n};
+        while (true) {
+            gids = try fonts.gpa.realloc(gids, max);
+            gprops = try fonts.gpa.realloc(gprops, max);
+            const hr = fonts.analyzer.vtbl.GetGlyphs(fonts.analyzer, t.ptr, n, face.face, win.base.FALSE, @intFromBool(options.rtl), &run.analysis, locale, null, if (nf > 0) &tf_ptrs else null, if (nf > 0) &range_len else null, if (nf > 0) 1 else 0, max, cmap.ptr, tprops.ptr, gids.ptr, gprops.ptr, &count);
+            if (hr == dw.E_NOT_SUFFICIENT_BUFFER and max < 1 << 20) {
+                max *= 2;
+                continue;
+            }
+            try dw.check(hr);
+            break;
+        }
+        const adv = try fonts.gpa.alloc(f32, count);
+        defer fonts.gpa.free(adv);
+        const off = try fonts.gpa.alloc(win.d2d.GlyphOffset, count);
+        defer fonts.gpa.free(off);
+        try dw.check(fonts.analyzer.vtbl.GetGlyphPlacements(fonts.analyzer, t.ptr, cmap.ptr, tprops.ptr, n, gids.ptr, gprops.ptr, count, face.face, size, win.base.FALSE, @intFromBool(options.rtl), &run.analysis, locale, if (nf > 0) &tf_ptrs else null, if (nf > 0) &range_len else null, if (nf > 0) 1 else 0, adv.ptr, off.ptr));
+        const base_index: u32 = @intCast(all_glyphs.items.len);
+        for (cmap, 0..) |c, k| out.clusters[run.start + k] = base_index + c;
+        try all_glyphs.appendSlice(arena, gids[0..count]);
+        try all_advances.appendSlice(arena, adv);
+        try all_offsets.appendSlice(arena, off);
+    }
+    out.glyphs = all_glyphs.items;
+    out.advances = all_advances.items;
+    out.offsets = all_offsets.items;
+    return out;
+}
 
 /// Glyph indices and advances (in DIPs at `size`) for code points in one face.
 pub fn glyphs(face: *const Face, cps: []const u32, size: f32, out_glyphs: []u16, out_advances: []f32) dw.Error!void {
@@ -340,6 +451,37 @@ test "find installed fonts and fall back per character" {
     const m = try fonts.match(&.{ "Nope", "sans-serif" }, 400, .normal, &d, .unknown);
     try std.testing.expectEqualStrings("Arial", m.family);
     try std.testing.expect(d.has(.missing_font));
+}
+
+test "fallback for a symbol in a bold face" {
+    const gpa = std.testing.allocator;
+    var fonts = try Fonts.init(gpa, .{});
+    defer fonts.deinit();
+    const cambria = (try fonts.family("Cambria", 700, .normal)).?;
+    try std.testing.expect(!cambria.has(0x2218)); // ∘
+    // DirectWrite picks Cambria Math, which reports the family name "Cambria": the face must
+    // be used as returned, not looked up again by name (that gives Cambria Bold, without ∘).
+    const sub = (try fonts.faceFor(cambria, 0x2218, 700, .normal)).?;
+    try std.testing.expect(sub.has(0x2218));
+}
+
+test "shaping applies kerning and ligatures" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fonts = try Fonts.init(gpa, .{});
+    defer fonts.deinit();
+    const f = (try fonts.family("Cambria", 400, .normal)).?;
+    const av = win.L("AV");
+    const kerned = try shape(&fonts, arena.allocator(), f, av, 100, .{});
+    const plain = try shape(&fonts, arena.allocator(), f, av, 100, .{ .kerning = false });
+    try std.testing.expectEqual(2, kerned.glyphs.len);
+    try std.testing.expect(kerned.advances[0] < plain.advances[0]); // "AV" is kerned tighter
+    const fi = win.L("fi");
+    const lig = try shape(&fonts, arena.allocator(), f, fi, 100, .{});
+    const nolig = try shape(&fonts, arena.allocator(), f, fi, 100, .{ .ligatures = false });
+    try std.testing.expectEqual(2, nolig.glyphs.len);
+    if (lig.glyphs.len == 1) try std.testing.expectEqual(lig.clusters[0], lig.clusters[1]); // one cluster
 }
 
 test "glyph outline" {

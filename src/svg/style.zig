@@ -86,6 +86,8 @@ pub const Style = struct {
     crisp_edges: bool = false,
     /// `image-rendering: pixelated` (or optimizeSpeed, crisp-edges): nearest-neighbour.
     pixelated: bool = false,
+    /// `font-kerning: none` turns kerning off.
+    kerning: bool = true,
     // ---- not inherited
     opacity: f32 = 1,
     display: bool = true,
@@ -447,7 +449,12 @@ pub const Styler = struct {
                 const v = ident orelse return false;
                 s.pixelated = std.mem.eql(u8, v, "pixelated") or std.mem.eql(u8, v, "optimizeSpeed") or std.mem.eql(u8, v, "crisp-edges") or std.mem.eql(u8, v, "optimize-contrast");
             },
-            .font_stretch, .font_variant, .font_kerning, .text_rendering, .color_interpolation, .color_interpolation_filters, .isolation, .unicode_bidi, .mask_type => {},
+            .font_kerning => {
+                const v = ident orelse return false;
+                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "normal") and !std.mem.eql(u8, v, "none")) return false;
+                s.kerning = !std.mem.eql(u8, v, "none");
+            },
+            .font_stretch, .font_variant, .text_rendering, .color_interpolation, .color_interpolation_filters, .isolation, .unicode_bidi, .mask_type => {},
         }
         return true;
     }
@@ -546,6 +553,7 @@ fn styleField(comptime p: Property) []const u8 {
         .direction => "rtl",
         .shape_rendering => "crisp_edges",
         .image_rendering => "pixelated",
+        .font_kerning => "kerning",
         else => "",
     };
 }

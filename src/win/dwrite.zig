@@ -53,9 +53,16 @@ pub const Factory2 = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
         GetSystemFontCollection: *const fn (Self, *?*FontCollection, BOOL) callconv(.winapi) HRESULT, // 3
-        _p4: [22]Pad, // 4 CreateCustomFontCollection .. 25 IDWriteFactory1::CreateCustomRenderingParams
+        _p4: [17]Pad, // 4 CreateCustomFontCollection .. 20 CreateEllipsisTrimmingSign
+        CreateTextAnalyzer: *const fn (Self, *?*TextAnalyzer) callconv(.winapi) HRESULT, // 21
+        _p22: [4]Pad, // 22 CreateNumberSubstitution .. 25 IDWriteFactory1::CreateCustomRenderingParams
         GetSystemFontFallback: *const fn (Self, *?*FontFallback) callconv(.winapi) HRESULT, // 26
     },
+    pub fn createTextAnalyzer(self: *Factory2) Error!*TextAnalyzer {
+        var out: ?*TextAnalyzer = null;
+        try check(self.vtbl.CreateTextAnalyzer(self, &out));
+        return out.?;
+    }
     pub const iid = GUID.parse("0439fc60-ca44-4994-8dee-3a9af7b732ec");
 
     /// The shared factory, or null if this Windows lacks IDWriteFactory2.
@@ -333,7 +340,124 @@ pub const TextAnalysisSource = extern struct {
     }
 };
 
+// ---------------------------------------------------------------- shaping
+
+pub const ScriptAnalysis = extern struct { script: u16 = 0, shapes: u32 = 0 };
+pub const FontFeature = extern struct { tag: u32, parameter: u32 };
+pub const TypographicFeatures = extern struct { features: [*]const FontFeature, count: u32 };
+pub const E_NOT_SUFFICIENT_BUFFER = base.hresult(0x8007007A);
+
+pub fn featureTag(comptime t: *const [4]u8) u32 {
+    return @as(u32, t[0]) | @as(u32, t[1]) << 8 | @as(u32, t[2]) << 16 | @as(u32, t[3]) << 24;
+}
+
+/// IDWriteTextAnalyzer: script itemization, glyph shaping and placement.
+pub const TextAnalyzer = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        AnalyzeScript: *const fn (Self, *TextAnalysisSource, u32, u32, *TextAnalysisSink) callconv(.winapi) HRESULT, // 3
+        _p4: [3]Pad, // 4 AnalyzeBidi, 5 AnalyzeNumberSubstitution, 6 AnalyzeLineBreakpoints
+        GetGlyphs: *const fn (
+            Self,
+            [*]const u16, // text
+            u32, // text length
+            *FontFace,
+            BOOL, // sideways
+            BOOL, // right to left
+            *const ScriptAnalysis,
+            ?base.WSTR, // locale
+            ?*anyopaque, // number substitution
+            ?[*]const *const TypographicFeatures,
+            ?[*]const u32, // feature range lengths
+            u32, // feature ranges
+            u32, // max glyph count
+            [*]u16, // cluster map
+            [*]u16, // text props
+            [*]u16, // glyph indices
+            [*]u16, // glyph props
+            *u32, // actual glyph count
+        ) callconv(.winapi) HRESULT, // 7
+        GetGlyphPlacements: *const fn (
+            Self,
+            [*]const u16, // text
+            [*]const u16, // cluster map
+            [*]u16, // text props
+            u32, // text length
+            [*]const u16, // glyph indices
+            [*]const u16, // glyph props
+            u32, // glyph count
+            *FontFace,
+            f32, // em size
+            BOOL, // sideways
+            BOOL, // right to left
+            *const ScriptAnalysis,
+            ?base.WSTR, // locale
+            ?[*]const *const TypographicFeatures,
+            ?[*]const u32, // feature range lengths
+            u32, // feature ranges
+            [*]f32, // advances
+            [*]d2d.GlyphOffset, // offsets
+        ) callconv(.winapi) HRESULT, // 8
+    },
+};
+
+/// IDWriteTextAnalysisSink implemented in Zig: collects script runs from AnalyzeScript.
+/// Lives on the stack; reference counting is ignored.
+pub const TextAnalysisSink = extern struct {
+    vtbl: *const Vtbl = &vtable,
+    runs: *std.ArrayList(Run),
+    gpa: *const std.mem.Allocator,
+    failed: bool = false,
+
+    pub const Run = struct { start: u32, len: u32, analysis: ScriptAnalysis };
+
+    const Vtbl = extern struct {
+        unk: IUnknownVtbl,
+        SetScriptAnalysis: *const fn (*TextAnalysisSink, u32, u32, *const ScriptAnalysis) callconv(.winapi) HRESULT,
+        SetLineBreakpoints: *const fn (*TextAnalysisSink, u32, u32, *const anyopaque) callconv(.winapi) HRESULT,
+        SetBidiLevel: *const fn (*TextAnalysisSink, u32, u32, u8, u8) callconv(.winapi) HRESULT,
+        SetNumberSubstitution: *const fn (*TextAnalysisSink, u32, u32, ?*anyopaque) callconv(.winapi) HRESULT,
+    };
+    pub const iid = GUID.parse("5810cd44-0ca0-4701-b3fa-bec5182ae4f6");
+
+    const vtable: Vtbl = .{
+        .unk = .{ .QueryInterface = qi, .AddRef = one, .Release = one },
+        .SetScriptAnalysis = setScript,
+        .SetLineBreakpoints = ignore3,
+        .SetBidiLevel = ignoreBidi,
+        .SetNumberSubstitution = ignoreNum,
+    };
+    fn qi(self: Self, riid: *const GUID, out: *?*anyopaque) callconv(.winapi) HRESULT {
+        if (std.meta.eql(riid.*, iid) or std.meta.eql(riid.*, base.IID_IUnknown)) {
+            out.* = self;
+            return base.S_OK;
+        }
+        out.* = null;
+        return base.E_NOINTERFACE;
+    }
+    fn one(_: Self) callconv(.winapi) u32 {
+        return 1;
+    }
+    fn setScript(self: *TextAnalysisSink, pos: u32, len: u32, a: *const ScriptAnalysis) callconv(.winapi) HRESULT {
+        self.runs.append(self.gpa.*, .{ .start = pos, .len = len, .analysis = a.* }) catch {
+            self.failed = true;
+            return base.E_OUTOFMEMORY;
+        };
+        return base.S_OK;
+    }
+    fn ignore3(_: *TextAnalysisSink, _: u32, _: u32, _: *const anyopaque) callconv(.winapi) HRESULT {
+        return base.S_OK;
+    }
+    fn ignoreBidi(_: *TextAnalysisSink, _: u32, _: u32, _: u8, _: u8) callconv(.winapi) HRESULT {
+        return base.S_OK;
+    }
+    fn ignoreNum(_: *TextAnalysisSink, _: u32, _: u32, _: ?*anyopaque) callconv(.winapi) HRESULT {
+        return base.S_OK;
+    }
+};
+
 test "layouts" {
+    try std.testing.expectEqual(8, @sizeOf(ScriptAnalysis));
     try std.testing.expectEqual(20, @sizeOf(FontMetrics));
     try std.testing.expectEqual(28, @sizeOf(GlyphMetrics));
 }

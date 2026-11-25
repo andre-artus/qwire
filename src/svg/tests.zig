@@ -267,3 +267,29 @@ test "gradient href: geometry only from the same kind; clipPath transform outsid
     try expectColor(.{ 0, 0, 0, 0 }, px(p, 5, 15));
     try expectColor(.{ 0, 0, 255, 255 }, px(p, 15, 15));
 }
+
+test "text is shaped: kerning narrows the line, font-kerning: none turns it off" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // The same kerned string twice, end-anchored at x=190: the kerned line starts further right.
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>
+        \\<text x='190' y='25' font-family='Cambria' font-size='24' text-anchor='end'>AVAVAVAVAV</text>
+        \\<text x='190' y='55' font-family='Cambria' font-size='24' text-anchor='end' font-kerning='none'>AVAVAVAVAV</text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    const leftmost = struct {
+        fn scan(pm: svg.Pixmap, y0: usize, y1: usize) usize {
+            var best: usize = pm.width;
+            for (y0..y1) |y| for (0..pm.width) |x| {
+                if (pm.data[(y * pm.width + x) * 4 + 3] > 128) best = @min(best, x);
+            };
+            return best;
+        }
+    }.scan;
+    const kerned = leftmost(p, 5, 30);
+    const unkerned = leftmost(p, 35, 60);
+    try testing.expect(kerned > unkerned + 5);
+    try testing.expect(!f.diags.has(.invalid_value));
+}

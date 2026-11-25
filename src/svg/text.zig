@@ -1,10 +1,11 @@
 //! SVG text layout (SVG 2 §11, simplified): characters collected from `text`/`tspan`,
-//! white space collapsed as browsers do, per-character x/y/dx/dy/rotate, text chunks with
-//! `text-anchor`, baselines, per-character font fallback (reported), glyph runs for fills
-//! and outlines for strokes, `paint-order` and clipping.
+//! white space collapsed as browsers do, per-character font fallback (reported), shaping by
+//! DirectWrite (kerning, ligatures, marks) over runs of one face and style, then SVG's
+//! per-character x/y/dx/dy/rotate on the resulting clusters, text chunks with `text-anchor`,
+//! baselines, glyph runs for fills and outlines for strokes, `paint-order` and clipping.
 //!
-//! Not yet: shaping (kerning, ligatures, complex scripts, bidi), `textPath`, vertical text,
-//! `textLength`, text decoration. Each is reported when it occurs.
+//! Not yet: bidirectional reordering, `textPath`, vertical text, `textLength`, text
+//! decoration. Each is reported when it occurs.
 
 const std = @import("std");
 const css = @import("css");
@@ -30,7 +31,11 @@ const Char = struct {
     rotate: ?f32 = null,
     // after layout
     face: *font.Face = undefined,
-    glyph: u16 = 0,
+    /// The glyphs of this character's cluster: `Layout.glyphs[g0..][0..gn]`. Only the first
+    /// character of a cluster (a ligature, a base with marks) has any; the rest have gn = 0.
+    g0: u32 = 0,
+    gn: u32 = 0,
+    /// The cluster's advance (0 for characters inside a cluster).
     advance: f32 = 0,
     px: f32 = 0,
     py: f32 = 0,
@@ -50,6 +55,10 @@ const PosLists = struct {
 
 const Layout = struct {
     chars: []Char,
+    glyphs: []const u16,
+    /// Shaped advances (DIPs).
+    advances: []const f32,
+    offsets: []const draw.GlyphOffset,
     bbox: ?Rect,
 };
 
@@ -169,7 +178,18 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             break :blk f;
         };
         var face = base;
+        // CSS font matching: each character tries the whole font-family list first (that's
+        // what the author asked for, so no diagnostic), then the system fallback (reported).
         if (!base.has(ch.cp) and ch.cp != ' ') {
+            for (st.font_family) |name| {
+                const f = try b.fonts.family(name, st.font_weight, st.font_style) orelse continue;
+                if (f.has(ch.cp)) {
+                    face = f;
+                    break;
+                }
+            }
+        }
+        if (!face.has(ch.cp) and ch.cp != ' ') {
             const key = @as(u64, ch.cp) << 32 | @as(u64, @truncate(@intFromPtr(base) >> 4));
             if (try b.fonts.faceFor(base, ch.cp, st.font_weight, st.font_style)) |sub| {
                 face = sub;
@@ -187,11 +207,57 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             }
         }
         ch.face = face;
-        var g: [1]u16 = undefined;
-        var adv: [1]f32 = undefined;
-        try font.glyphs(face, &.{ch.cp}, st.font_size, &g, &adv);
-        ch.glyph = g[0];
-        ch.advance = adv[0];
+        if (isRtl(ch.cp)) b.reportOnceText(el, "bidi", "right-to-left text is not supported yet: drawn left to right, unreordered");
+    }
+
+    // Shaping: runs of one face and style with no explicit position inside them.
+    var glyphs: std.ArrayList(u16) = .empty;
+    var advances: std.ArrayList(f32) = .empty;
+    var offsets: std.ArrayList(draw.GlyphOffset) = .empty;
+    var units: std.ArrayList(u16) = .empty;
+    var first_unit: std.ArrayList(u32) = .empty;
+    var r: usize = 0;
+    while (r < chars.len) {
+        var e = r + 1;
+        while (e < chars.len and sameRun(chars[r], chars[e])) e += 1;
+        const run = chars[r..e];
+        units.clearRetainingCapacity();
+        first_unit.clearRetainingCapacity();
+        for (run) |ch| {
+            try first_unit.append(b.scratch, @intCast(units.items.len));
+            var buf: [2]u16 = undefined;
+            if (ch.cp >= 0x10000) {
+                const v = ch.cp - 0x10000;
+                buf = .{ @intCast(0xD800 + (v >> 10)), @intCast(0xDC00 + (v & 0x3FF)) };
+                try units.appendSlice(b.scratch, &buf);
+            } else try units.append(b.scratch, @intCast(ch.cp));
+        }
+        const st = run[0].style;
+        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning });
+        const base: u32 = @intCast(glyphs.items.len);
+        try glyphs.appendSlice(b.scratch, shaped.glyphs);
+        try advances.appendSlice(b.scratch, shaped.advances);
+        try offsets.appendSlice(b.scratch, shaped.offsets);
+        // A character starts a cluster when its first unit maps to a new first glyph.
+        for (run, 0..) |*ch, k| {
+            const g = shaped.clusters[first_unit.items[k]];
+            if (k > 0 and g == shaped.clusters[first_unit.items[k - 1]]) continue;
+            var next_g: u32 = @intCast(shaped.glyphs.len);
+            var n = k + 1;
+            while (n < run.len) : (n += 1) {
+                const gn = shaped.clusters[first_unit.items[n]];
+                if (gn != g) {
+                    next_g = gn;
+                    break;
+                }
+            }
+            ch.g0 = base + g;
+            ch.gn = next_g -| g;
+            var adv: f32 = 0;
+            for (shaped.advances[g..][0..ch.gn]) |a| adv += a;
+            ch.advance = adv;
+        }
+        r = e;
     }
 
     // Positions and chunks.
@@ -207,7 +273,8 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         ch.px = x;
         ch.py = y + baselineShift(ch, s);
         ch.chunk = chunk;
-        x += ch.advance + ch.style.letter_spacing;
+        // letter-spacing applies per cluster (typographic character unit).
+        if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing;
         if (ch.cp == ' ') x += ch.style.word_spacing;
     }
     // text-anchor per chunk (the anchor of the chunk's first character).
@@ -234,7 +301,24 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         const desc = @as(f32, @floatFromInt(ch.face.metrics.descent)) * sc;
         box = Rect.unite(box, .{ .x = ch.px, .y = ch.py - asc, .w = ch.advance, .h = asc + desc });
     }
-    return .{ .chars = chars, .bbox = box };
+    return .{ .chars = chars, .glyphs = glyphs.items, .advances = advances.items, .offsets = offsets.items, .bbox = box };
+}
+
+/// Whether `c` can be shaped in the same run as the run starting at `start`.
+fn sameRun(start: Char, c: Char) bool {
+    if (c.face != start.face or c.style != start.style) return false;
+    if (c.x != null or c.y != null or c.dx != 0 or c.dy != 0) return false;
+    const rotated = struct {
+        fn f(ch: Char) bool {
+            return ch.rotate != null and ch.rotate.? != 0;
+        }
+    }.f;
+    return !rotated(start) and !rotated(c);
+}
+
+/// Strong right-to-left characters (Hebrew, Arabic, Syriac, Thaana, N'Ko and their forms).
+fn isRtl(cp: u21) bool {
+    return (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or (cp >= 0x1E800 and cp <= 0x1EFFF);
 }
 
 /// The vertical offset of a character's glyph from the text's baseline.
@@ -295,11 +379,34 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
         };
         if (all_space) continue;
 
-        const glyph_ids = try a.alloc(u16, run.len);
-        const advances = try a.alloc(f32, run.len);
+        var count: usize = 0;
+        for (run) |ch| count += ch.gn;
+        if (count == 0) continue;
+        const glyph_ids = try a.alloc(u16, count);
+        const advances = try a.alloc(f32, count);
+        const offsets = try a.alloc(draw.GlyphOffset, count);
+        var gi: usize = 0;
         for (run, 0..) |ch, k| {
-            glyph_ids[k] = ch.glyph;
-            advances[k] = if (k + 1 < run.len) run[k + 1].px - ch.px else ch.advance;
+            if (ch.gn == 0) continue;
+            // The next cluster in this run, whose position the advances must reach.
+            var next_px: ?f32 = null;
+            for (run[k + 1 ..]) |nx| if (nx.gn > 0) {
+                next_px = nx.px;
+                break;
+            };
+            var x = ch.px;
+            for (0..ch.gn) |q| {
+                const src = ch.g0 + q;
+                glyph_ids[gi] = lay.glyphs[src];
+                offsets[gi] = lay.offsets[src];
+                var adv = lay.advances[src];
+                if (q + 1 == ch.gn) {
+                    if (next_px) |np| adv = np - x;
+                }
+                advances[gi] = adv;
+                x += adv;
+                gi += 1;
+            }
         }
         var origin: draw.Point = .{ .x = run[0].px, .y = run[0].py };
         var tm = m;
@@ -310,12 +417,12 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
         for (st.paint_order) |item| switch (item) {
             .fill => if (try b.paintFor(st.fill, st, lay.bbox, el)) |paint| {
                 const face_index = try b.d.addFace(run[0].face.face);
-                const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances });
+                const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets });
                 try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm } });
             },
             .stroke => if (st.stroke != .none) {
                 b.pb.reset();
-                try font.outline(run[0].face.face, st.font_size, glyph_ids, advances, &.{}, b.gpa, &b.pb, Matrix.translate(origin.x, origin.y));
+                try font.outline(run[0].face.face, st.font_size, glyph_ids, advances, offsets, b.gpa, &b.pb, Matrix.translate(origin.x, origin.y));
                 if (b.pb.verbs.items.len == 0) continue;
                 const path = try b.pb.finish(a, .nonzero);
                 const pi = try b.d.addPath(path);
@@ -336,10 +443,13 @@ pub fn outlinePath(b: *Builder, el: u32, s: *const Style) build_mod.Error!?u32 {
     var all: draw.PathBuilder = .{};
     defer all.deinit(b.gpa);
     for (lay.chars) |ch| {
-        if (ch.cp == ' ' or !ch.style.visible) continue;
+        if (ch.cp == ' ' or ch.gn == 0 or !ch.style.visible) continue;
         var m = Matrix.translate(ch.px, ch.py);
         if (ch.rotate) |r| m = m.pre(Matrix.rotate(r));
-        try font.outline(ch.face.face, ch.style.font_size, &.{ch.glyph}, &.{ch.advance}, &.{}, b.gpa, &all, m);
+        const g = lay.glyphs[ch.g0..][0..ch.gn];
+        const adv = lay.advances[ch.g0..][0..ch.gn];
+        const off = lay.offsets[ch.g0..][0..ch.gn];
+        try font.outline(ch.face.face, ch.style.font_size, g, adv, off, b.gpa, &all, m);
     }
     if (all.verbs.items.len == 0) return null;
     return try b.d.addPath(try all.finish(b.alloc(), s.clip_rule));
