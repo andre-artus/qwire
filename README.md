@@ -121,14 +121,14 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Area | Done | Not yet (reported when met) |
 |---|---|---|
 | Structure | `svg` (nested), `g`, `defs`, `use`, `symbol`, `switch`, `systemLanguage`, `a`, viewBox, preserveAspectRatio, `transform` (attribute and CSS), `transform-origin`, `display`, `visibility`, `overflow` clipping, cycle and expansion limits | `image` holding SVG |
-| Shapes and paint | all shapes, full path grammar with error recovery, fill/stroke, opacities, rules, caps, joins, miter limit, dashes, zero-length caps, `paint-order`, `vector-effect`, linear and radial gradients (units, transforms, spread, `href` chains), markers (auto orientation, units, viewBox), clip paths (units, nested, text), group opacity, `<image>` (data URIs, files through the host resolver, `image-rendering`) | masks, patterns, blend modes, `context-fill`/`context-stroke`, radial `fr` (drawn as 0), focal points outside the circle (moved onto it) |
+| Shapes and paint | all shapes, full path grammar with error recovery, fill/stroke, opacities, rules, caps, joins, miter limit, dashes, zero-length caps, `paint-order`, `vector-effect`, linear and radial gradients (units, transforms, spread, `href` chains), markers (auto orientation, units, viewBox), clip paths (units, nested, text), masks (luminance and alpha, units, regions, nested), group opacity, `<image>` (data URIs, files through the host resolver, `image-rendering`) | patterns, blend modes, `context-fill`/`context-stroke`, radial `fr` (drawn as 0), focal points outside the circle (moved onto it) |
 | Filters (tier 2) | every `fe*` primitive except `feImage`, run as Direct2D effects at device resolution: blur, offset, flood, composite (including arithmetic), merge, blend, colour matrix, component transfer, morphology, tile, turbulence, displacement map, convolve matrix, diffuse and specular lighting (distant, point and spot lights), drop shadow; filter and primitive regions and units, `in`/`result`, linearRGB and sRGB | `feImage`; BackgroundImage, FillPaint and StrokePaint inputs (transparent instead); CSS filter functions |
 | Text | `text`/`tspan`, white space as browsers handle it, shaping by DirectWrite (kerning, ligatures, marks), x/y/dx/dy/rotate lists, chunks, `text-anchor`, baselines, `baseline-shift`, letter and word spacing, `font-kerning`, per-character fallback through the `font-family` list and then the system (each system substitution reported), stroked text and halos via outlines, text in clip paths | bidi reordering, `textPath`, `textLength`, vertical text, decoration |
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
 
-Against resvg's references (300 px), 1,237 of 1,780 tests are within 1% of pixels. By
-category: shapes 128/133, painting 255/314, structure 228/267, paint servers 125/163,
-filters 286/416, text 163/387, masking 52/100. The runner renders the resvg suite with that
+Against resvg's references (300 px), 1,276 of 1,780 tests are within 1% of pixels. By
+category: shapes 128/133, painting 255/314, structure 228/267, paint servers 124/163,
+filters 290/416, text 162/387, masking 89/100. The runner renders the resvg suite with that
 harness's font setup: the generic families map to its Noto test fonts, which must be
 installed (they're in its `tests/fonts`). Some references follow SVG 1.1 or resvg's own
 choices where browsers differ. Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size

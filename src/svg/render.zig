@@ -266,10 +266,29 @@ pub const Builder = struct {
             .filter => |fi| filter_index = fi,
         };
         if (s.filter_functions) b.reportOnce(.unsupported, b.loc(el), "filter-functions", "CSS filter functions (blur(), drop-shadow()...) are not supported yet; drawn unfiltered", .{});
+        var mask_plan: ?MaskPlan = null;
+        if (s.mask) |mid| switch (try b.planMask(mid, el, &s)) {
+            .unmasked => {},
+            .hidden => return,
+            .mask => |mp| mask_plan = mp,
+        };
+        // Nesting, outside in: group (opacity, clip), mask, filter. (On error the whole
+        // drawing is discarded, so the closing commands needn't be deferred.)
         const grouped = try b.pushGroup(el, &s, m);
-        defer if (grouped) b.d.add(.pop) catch {};
+        if (mask_plan) |mp| try b.d.add(.{ .push_mask = .{ .mask = mp.index, .transform = m } });
         if (filter_index) |fi| try b.d.add(.{ .push_filter = .{ .filter = fi, .transform = m } });
-        defer if (filter_index != null) b.d.add(.pop_filter) catch {};
+        try b.renderContent(el, tag, &s, m);
+        if (filter_index != null) try b.d.add(.pop_filter);
+        if (mask_plan) |mp| {
+            try b.d.add(.mask_content);
+            try b.renderMaskContent(mp, m);
+            try b.d.add(.pop_mask);
+        }
+        if (grouped) try b.d.add(.pop);
+    }
+
+    fn renderContent(b: *Builder, el: u32, tag: Tag, s_: *const Style, m: Matrix) Error!void {
+        const s = s_.*;
 
         switch (tag) {
             .svg => try b.renderViewport(el, &s, m, null, null),
@@ -290,6 +309,96 @@ pub const Builder = struct {
             .text => try text.render(b, el, &s, m),
             .image => try b.renderImage(el, &s, m),
             else => {},
+        }
+    }
+
+    // ------------------------------------------------------------ masks
+
+    pub const MaskPlan = struct {
+        index: u32,
+        el: u32,
+        /// maskContentUnits: identity, or the bounding-box mapping.
+        content: Matrix,
+        user: u32,
+        user_style: *const Style,
+        region: Rect,
+    };
+
+    const MaskOutcome = union(enum) { unmasked, hidden, mask: MaskPlan };
+
+    fn planMask(b: *Builder, id: []const u8, user: u32, user_style: *const Style) Error!MaskOutcome {
+        const el = b.doc.byId(id) orelse {
+            diag.reportFallback(b.diags, .reference, b.loc(user), "mask '#{s}' doesn't exist", .{id}, "drawn unmasked", .{});
+            return .unmasked;
+        };
+        if (b.doc.tag(el) != .mask) {
+            diag.reportFallback(b.diags, .reference, b.loc(user), "'#{s}' is a <{s}>, not a <mask>", .{ id, b.doc.localName(el) }, "drawn unmasked", .{});
+            return .unmasked;
+        }
+        if (b.active.contains(el)) {
+            // Undefined in the spec; resvg draws unmasked, which also shows something.
+            diag.reportFallback(b.diags, .reference, b.loc(user), "mask '#{s}' refers to itself", .{id}, "drawn unmasked", .{});
+            return .unmasked;
+        }
+        const ms = try b.styler.originalStyle(el);
+        const bbox = try b.bboxOf(user, user_style);
+        const obb = !std.mem.eql(u8, attrs.trim(b.doc.attr(el, "maskUnits") orelse ""), "userSpaceOnUse");
+        const defaults = [_][]const u8{ "-10%", "-10%", "120%", "120%" };
+        const fields = [_][]const u8{ "x", "y", "width", "height" };
+        var v: [4]f32 = undefined;
+        for (fields, 0..) |n, i| {
+            const raw = b.doc.attr(el, n) orelse defaults[i];
+            const l = attrs.parseLength(raw) orelse attrs.parseLength(defaults[i]).?;
+            if (obb) {
+                const bb = bbox orelse return .hidden;
+                const frac = if (l.unit == .percent) l.value / 100 else l.value;
+                v[i] = switch (i) {
+                    0 => bb.x + frac * bb.w,
+                    1 => bb.y + frac * bb.h,
+                    2 => frac * bb.w,
+                    else => frac * bb.h,
+                };
+            } else v[i] = b.length(l, if (i % 2 == 0) .x else .y, ms);
+        }
+        if (!(v[2] > 0) or !(v[3] > 0)) return .hidden;
+        var content: Matrix = .identity;
+        if (std.mem.eql(u8, attrs.trim(b.doc.attr(el, "maskContentUnits") orelse ""), "objectBoundingBox")) {
+            const bb = bbox orelse return .hidden;
+            if (!(bb.w > 0) or !(bb.h > 0)) return .hidden;
+            content = .{ .a = bb.w, .d = bb.h, .e = bb.x, .f = bb.y };
+        }
+        const region: Rect = .{ .x = v[0], .y = v[1], .w = v[2], .h = v[3] };
+        const index = try b.d.addMask(.{
+            .region = region,
+            .luminance = !ms.mask_alpha,
+            .linear = ms.linear_interpolation,
+        });
+        return .{ .mask = .{ .index = index, .el = el, .content = content, .user = user, .user_style = user_style, .region = region } };
+    }
+
+    /// The mask's own drawing, in the masked element's user space. A `mask` on the <mask>
+    /// element masks this drawing in turn.
+    fn renderMaskContent(b: *Builder, plan: MaskPlan, m: Matrix) Error!void {
+        if (!try b.enter(plan.el)) return;
+        defer b.leave(plan.el);
+        const ms = try b.styler.originalStyle(plan.el);
+        var nested: ?MaskPlan = null;
+        if (ms.mask) |mid| switch (try b.planMask(mid, plan.user, plan.user_style)) {
+            .unmasked => {},
+            .hidden => return,
+            .mask => |mp| nested = mp,
+        };
+        // The mask region, clipped exactly in user space (the player's crop is only the
+        // device-space bounding box, too large when rotated).
+        const clip = try b.rectClip(plan.region);
+        try b.d.add(.{ .push = .{ .clip = clip, .transform = m } });
+        defer b.d.add(.pop) catch {};
+        if (nested) |n| try b.d.add(.{ .push_mask = .{ .mask = n.index, .transform = m } });
+        try b.renderChildren(plan.el, ms, m.pre(plan.content));
+        if (nested) |n| {
+            try b.d.add(.mask_content);
+            try b.renderMaskContent(n, m);
+            try b.d.add(.pop_mask);
         }
     }
 
@@ -315,7 +424,6 @@ pub const Builder = struct {
                 else => |x| return x,
             };
         }
-        if (s.mask != null) b.reportOnce(.unsupported, b.loc(el), "mask", "masks are not supported yet; drawn unmasked", .{});
         if (s.opacity >= 1 and clip == null) return false;
         try b.d.add(.{ .push = .{ .opacity = s.opacity, .clip = clip, .transform = m } });
         return true;

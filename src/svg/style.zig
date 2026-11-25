@@ -90,6 +90,8 @@ pub const Style = struct {
     kerning: bool = true,
     /// color-interpolation-filters: linearRGB (initial) or sRGB.
     linear_filters: bool = true,
+    /// color-interpolation: sRGB (initial) or linearRGB (masks compute luminance with it).
+    linear_interpolation: bool = false,
     // ---- not inherited
     opacity: f32 = 1,
     display: bool = true,
@@ -98,6 +100,8 @@ pub const Style = struct {
     mask: ?[]const u8 = null,
     /// `filter: url(#id)`.
     filter: ?[]const u8 = null,
+    /// `mask-type: alpha` (otherwise luminance).
+    mask_alpha: bool = false,
     /// CSS filter functions (blur(), drop-shadow()...): not supported yet.
     filter_functions: bool = false,
     flood_color: css.Color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } },
@@ -119,7 +123,7 @@ pub const Style = struct {
     fn inheritFrom(parent: *const Style) Style {
         var s = parent.*;
         const initial: Style = .{};
-        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "filter", "filter_functions", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "filter_functions", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
             @field(s, f) = @field(initial, f);
         }
         return s;
@@ -480,7 +484,20 @@ pub const Styler = struct {
                 if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "normal") and !std.mem.eql(u8, v, "none")) return false;
                 s.kerning = !std.mem.eql(u8, v, "none");
             },
-            .font_stretch, .font_variant, .text_rendering, .color_interpolation, .isolation, .unicode_bidi, .mask_type => {},
+            .mask_type => {
+                const v = ident orelse return false;
+                if (!std.mem.eql(u8, v, "alpha") and !std.mem.eql(u8, v, "luminance")) return false;
+                s.mask_alpha = std.mem.eql(u8, v, "alpha");
+            },
+            .color_interpolation => {
+                const v = ident orelse return false;
+                if (std.mem.eql(u8, v, "linearRGB")) {
+                    s.linear_interpolation = true;
+                } else if (std.mem.eql(u8, v, "sRGB") or std.mem.eql(u8, v, "auto")) {
+                    s.linear_interpolation = false;
+                } else return false;
+            },
+            .font_stretch, .font_variant, .text_rendering, .isolation, .unicode_bidi => {},
         }
         return true;
     }
@@ -581,6 +598,8 @@ fn styleField(comptime p: Property) []const u8 {
         .image_rendering => "pixelated",
         .font_kerning => "kerning",
         .color_interpolation_filters => "linear_filters",
+        .color_interpolation => "linear_interpolation",
+        .mask_type => "mask_alpha",
         .flood_color => "flood_color",
         .flood_opacity => "flood_opacity",
         .lighting_color => "lighting_color",

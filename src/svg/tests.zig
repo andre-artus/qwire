@@ -294,6 +294,32 @@ test "text is shaped: kerning narrows the line, font-kerning: none turns it off"
     try testing.expect(!f.diags.has(.invalid_value));
 }
 
+test "masks: luminance, alpha, region, and under rotation plus scale" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<mask id='lum'><rect width='20' height='10' fill='white'/><rect y='10' width='20' height='10' fill='black'/></mask>
+        \\<mask id='alpha' style='mask-type: alpha'><rect width='20' height='20' fill='black' fill-opacity='0.5'/></mask>
+        \\<rect width='10' height='20' fill='red' mask='url(#lum)'/>
+        \\<rect x='10' width='10' height='20' fill='blue' mask='url(#alpha)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 5, 5)); // white mask: shown
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 5, 15)); // black mask (luminance 0): hidden
+    try expectColor(.{ 0, 0, 255, 128 }, px(p, 15, 10)); // alpha mask: half
+
+    // A clipped layer under rotate + scale (infinite layer bounds used to lose it).
+    var q = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>
+        \\<mask id='m'><rect width='20' height='20' fill='white'/></mask>
+        \\<g mask='url(#m)' transform='rotate(45 20 20) scale(2)'><rect x='5' y='5' width='10' height='10' fill='lime'/></g>
+        \\</svg>
+    , .{});
+    defer q.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(q, 20, 28));
+}
+
 test "filters: flood, offset, composite, blur and an empty filter" {
     var f = try Fixture.init();
     defer f.deinit();

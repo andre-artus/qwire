@@ -272,6 +272,41 @@ fn matchingPop(cmds: []const dr.Command, open: usize) usize {
     return cmds.len;
 }
 
+/// Index of `mask_content` and `pop_mask` for the `push_mask` at `open`.
+fn maskParts(cmds: []const dr.Command, open: usize) [2]usize {
+    var depth: usize = 0;
+    var content: usize = cmds.len;
+    var i = open;
+    while (i < cmds.len) : (i += 1) switch (cmds[i]) {
+        .push_mask => depth += 1,
+        .mask_content => if (depth == 1) {
+            content = i;
+        },
+        .pop_mask => {
+            depth -= 1;
+            if (depth == 0) return .{ content, i };
+        },
+        else => {},
+    };
+    return .{ @min(content, cmds.len), cmds.len };
+}
+
+/// Plays commands [from, to) into a new command list on an auxiliary context.
+fn recordRange(s: *State, rec: *d2d.DeviceContext, from: usize, to: usize, aux: *Aux, level: usize) Error!*d2d.CommandList {
+    const list = try rec.createCommandList();
+    errdefer win.release(list);
+    rec.setTarget(list.image());
+    rec.beginDraw();
+    var sub = s.*;
+    sub.dc = rec;
+    const recorded = playRange(&sub, from, to, aux, level + 1);
+    rec.endDraw() catch {};
+    rec.setTarget(null);
+    try recorded;
+    try list.close();
+    return list;
+}
+
 fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!void {
     const d = s.d;
     const dc = s.dc;
@@ -329,10 +364,13 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
         },
         .push => |grp| {
             s.setTransform(grp.transform);
-            dc.pushLayer(.{
-                .geometric_mask = if (grp.clip) |c| try s.clip(c) else null,
-                .opacity = grp.opacity,
-            });
+            var params: d2d.LayerParameters1 = .{ .opacity = grp.opacity };
+            if (grp.clip) |c| {
+                const geo = try s.clip(c);
+                params.geometric_mask = geo;
+                params.content_bounds = geo.bounds(null) catch .infinite;
+            }
+            dc.pushLayer(params);
             depth += 1;
         },
         .pop => if (depth > 0) {
@@ -348,17 +386,8 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 continue;
             };
             // Record the content (device space) into a command list...
-            const list = try rec.createCommandList();
+            const list = try recordRange(s, rec, i + 1, close, aux, level);
             defer win.release(list);
-            rec.setTarget(list.image());
-            rec.beginDraw();
-            var sub = s.*;
-            sub.dc = rec;
-            const recorded = playRange(&sub, i + 1, close, aux, level + 1);
-            rec.endDraw() catch {};
-            rec.setTarget(null);
-            try recorded;
-            try list.close();
             // ...and draw it through the filter's effect graph.
             var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = fg.transform.then(s.base) };
             defer graph.release();
@@ -367,6 +396,26 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             dc.drawImage(output);
         },
         .pop_filter => {},
+        .push_mask => |mg| {
+            const parts = maskParts(d.commands.items, i);
+            const content_end = @min(parts[0], to);
+            const close = @min(parts[1], to);
+            defer i = close;
+            const rec = try aux.get(dc, level) orelse {
+                try playRange(s, i + 1, content_end, aux, level); // too deep: unmasked
+                continue;
+            };
+            const content = try recordRange(s, rec, i + 1, content_end, aux, level);
+            defer win.release(content);
+            const mask_list = try recordRange(s, rec, @min(content_end + 1, close), close, aux, level);
+            defer win.release(mask_list);
+            var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = mg.transform.then(s.base) };
+            defer graph.release();
+            const output = try graph.masked(content.image(), mask_list.image(), &d.masks.items[mg.mask]);
+            dc.setTransform(.identity);
+            dc.drawImage(output);
+        },
+        .mask_content, .pop_mask => {},
     };
 }
 

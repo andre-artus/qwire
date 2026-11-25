@@ -118,6 +118,11 @@ pub const Command = union(enum) {
     /// Starts content that a filter applies to. Balanced by `pop_filter`.
     push_filter: FilterGroup,
     pop_filter,
+    /// Masked content: `push_mask`, the content, `mask_content`, the mask's own drawing,
+    /// `pop_mask`. The content is drawn with the mask's luminance (or alpha) as its alpha.
+    push_mask: MaskGroup,
+    mask_content,
+    pop_mask,
 
     pub const Fill = struct { path: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
     pub const StrokeCmd = struct { path: u32, paint: Paint, opacity: f32 = 1, stroke: u32, transform: Matrix = .identity };
@@ -130,6 +135,12 @@ pub const Command = union(enum) {
         opacity: f32 = 1,
         /// Nearest-neighbour sampling (`image-rendering: pixelated`).
         nearest: bool = false,
+        transform: Matrix = .identity,
+    };
+    pub const MaskGroup = struct {
+        /// Index into `Drawing.masks`.
+        mask: u32,
+        /// The masked element's user space (where the mask region is).
         transform: Matrix = .identity,
     };
     pub const FilterGroup = struct {
@@ -160,6 +171,7 @@ pub const Drawing = struct {
     runs: std.ArrayList(GlyphRun) = .empty,
     images: std.ArrayList(Image) = .empty,
     filters: std.ArrayList(filter.Filter) = .empty,
+    masks: std.ArrayList(filter.Mask) = .empty,
     /// IDWriteFontFace pointers, AddRef'd; released by deinit.
     faces: std.ArrayList(*win.dwrite.FontFace) = .empty,
     /// Device-independent Direct2D resources made by the player, reused across draws.
@@ -196,6 +208,10 @@ pub const Drawing = struct {
     pub fn addClip(self: *Drawing, c: Clip) !u32 {
         try self.clips.append(self.allocator(), c);
         return @intCast(self.clips.items.len - 1);
+    }
+    pub fn addMask(self: *Drawing, m: filter.Mask) !u32 {
+        try self.masks.append(self.allocator(), m);
+        return @intCast(self.masks.items.len - 1);
     }
     pub fn addFilter(self: *Drawing, f: filter.Filter) !u32 {
         try self.filters.append(self.allocator(), f);

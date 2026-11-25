@@ -66,6 +66,9 @@ pub const StrokeStyleProperties1 = extern struct {
     transform_type: u32 = STROKE_TRANSFORM_TYPE_NORMAL,
 };
 pub const LayerParameters1 = extern struct {
+    /// Infinite (Direct2D recognises ±FLT_MAX as "no bounds"). Clipped layers pass their
+    /// clip's bounds instead: with a geometric mask under rotation plus scaling, infinite
+    /// bounds lose the whole layer.
     content_bounds: RectF = .infinite,
     geometric_mask: ?*Geometry = null,
     mask_antialias_mode: u32 = ANTIALIAS_MODE_PER_PRIMITIVE,

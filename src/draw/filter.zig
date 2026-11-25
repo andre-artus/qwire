@@ -69,6 +69,15 @@ pub const Primitive = struct {
     op: Op,
 };
 
+pub const Mask = struct {
+    /// The mask region (user space of the masked element); nothing shows outside it.
+    region: Rect,
+    /// Luminance (the default) or alpha (`mask-type: alpha`).
+    luminance: bool = true,
+    /// color-interpolation: linearRGB computes luminance from linear values.
+    linear: bool = false,
+};
+
 pub const Filter = struct {
     /// The filter region (user space).
     region: Rect,
@@ -387,6 +396,36 @@ pub const Graph = struct {
         var final = last.img;
         if (last.linear) final = try self.convert(final, false);
         return self.crop(final, f.region);
+    }
+
+    /// `content` shown through `mask_img` (both device space).
+    pub fn masked(self: *Graph, content: *d2d.Image, mask_img: *d2d.Image, mask: *const Mask) Error!*d2d.Image {
+        var m_img = mask_img;
+        if (mask.luminance) {
+            if (mask.linear) m_img = try self.convert(m_img, true);
+            // Luminance of the premultiplied colour is luminance × alpha: apply the matrix to
+            // the stored values as they are (straight mode skips un-premultiplying).
+            var m: [20]f32 = @splat(0);
+            m[15] = 0.2125;
+            m[16] = 0.7154;
+            m[17] = 0.0721;
+            var dm: [20]f32 = undefined;
+            for (0..4) |out_c| {
+                for (0..5) |in_c| dm[in_c * 4 + out_c] = m[out_c * 5 + in_c];
+            }
+            const e = try self.effect(&d2d.CLSID.ColorMatrix);
+            e.setInput(0, m_img);
+            try e.set(0, dm);
+            try e.set(1, @as(u32, 2)); // straight
+            try e.set(2, @as(i32, 1));
+            m_img = try self.out(e);
+        }
+        m_img = try self.crop(m_img, mask.region);
+        const e = try self.effect(&d2d.CLSID.Composite);
+        e.setInput(0, content);
+        e.setInput(1, m_img);
+        try e.set(0, @as(u32, 3)); // destination in: content × mask alpha
+        return self.out(e);
     }
 
     fn transfer(self: *Graph, img: *d2d.Image, ch: u32, func: TransferFunc) Error!*d2d.Image {
