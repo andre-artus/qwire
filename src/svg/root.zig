@@ -140,4 +140,5 @@ test {
     _ = @import("attrs.zig");
     _ = document;
     _ = @import("tests.zig");
+    _ = @import("text.zig");
 }

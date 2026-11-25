@@ -377,6 +377,30 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
     return out;
 }
 
+/// Resolved bidi embedding levels (Unicode Bidirectional Algorithm, by DirectWrite) for each
+/// UTF-16 unit of a paragraph with the given base direction.
+pub fn bidiLevels(fonts: *Fonts, arena: std.mem.Allocator, text: []const u16, rtl: bool) error{OutOfMemory}![]u8 {
+    const out = try arena.alloc(u8, text.len);
+    @memset(out, @intFromBool(rtl));
+    if (text.len == 0) return out;
+    var runs: std.ArrayList(dw.TextAnalysisSink.Run) = .empty;
+    defer runs.deinit(fonts.gpa);
+    var levels: std.ArrayList(dw.TextAnalysisSink.BidiRun) = .empty;
+    defer levels.deinit(fonts.gpa);
+    var source = dw.TextAnalysisSource.init(text);
+    source.rtl = @intFromBool(rtl);
+    var sink: dw.TextAnalysisSink = .{ .runs = &runs, .gpa = &fonts.gpa, .bidi = &levels };
+    if (!win.base.succeeded(fonts.analyzer.vtbl.AnalyzeBidi(fonts.analyzer, &source, 0, @intCast(text.len), &sink)) or sink.failed) {
+        if (sink.failed) return error.OutOfMemory;
+        return out;
+    }
+    for (levels.items) |r| {
+        if (r.start >= text.len) continue;
+        @memset(out[r.start..@min(text.len, r.start + r.len)], r.level);
+    }
+    return out;
+}
+
 /// Glyph indices and advances (in DIPs at `size`) for code points in one face.
 pub fn glyphs(face: *const Face, cps: []const u32, size: f32, out_glyphs: []u16, out_advances: []f32) dw.Error!void {
     try face.face.glyphIndices(cps, out_glyphs);
@@ -463,11 +487,18 @@ const OutlineSink = extern struct {
 
 /// Appends the outlines of a glyph run (origin at (0,0) on the baseline, y down) to `b`,
 /// transformed by `m`.
-pub fn outline(face: *dw.FontFace, size: f32, glyph_ids: []const u16, advances: []const f32, offsets: []const win.d2d.GlyphOffset, gpa: std.mem.Allocator, b: *draw.PathBuilder, m: draw.Matrix) (dw.Error || error{OutOfMemory})!void {
+pub const OutlineOptions = struct {
+    /// A right-to-left run: the origin is its right end and glyphs advance leftward.
+    rtl: bool = false,
+    /// Glyphs turned 90° for vertical text.
+    sideways: bool = false,
+};
+
+pub fn outline(face: *dw.FontFace, size: f32, glyph_ids: []const u16, advances: []const f32, offsets: []const win.d2d.GlyphOffset, gpa: std.mem.Allocator, b: *draw.PathBuilder, m: draw.Matrix, options: OutlineOptions) (dw.Error || error{OutOfMemory})!void {
     if (glyph_ids.len == 0) return;
     var ctx: OutlineSink.Ctx = .{ .b = b, .gpa = gpa, .m = m };
     var sink: OutlineSink = .{ .ctx = &ctx };
-    try face.glyphRunOutline(size, glyph_ids, advances, if (offsets.len == 0) null else offsets, &sink);
+    try face.glyphRunOutline(size, glyph_ids, advances, if (offsets.len == 0) null else offsets, options.sideways, options.rtl, &sink);
     if (ctx.failed) return error.OutOfMemory;
 }
 
@@ -551,7 +582,7 @@ test "glyph outline" {
     try std.testing.expect(adv[0] > 10 and adv[0] < 20);
     var b: draw.PathBuilder = .{};
     defer b.deinit(gpa);
-    try outline(f.face, 20, &g, &adv, &.{}, gpa, &b, .identity);
+    try outline(f.face, 20, &g, &adv, &.{}, gpa, &b, .identity, .{});
     const bounds = (draw.Path{ .verbs = b.verbs.items, .points = b.points.items }).bounds().?;
     try std.testing.expect(bounds.y < 0); // above the baseline
     try std.testing.expect(bounds.h > 10);

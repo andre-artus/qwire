@@ -87,6 +87,11 @@ pub const GlyphRun = struct {
     advances: []const f32,
     /// Empty, or one per glyph.
     offsets: []const GlyphOffset = &.{},
+    /// Right to left: the origin is the run's right end and glyphs advance leftward (they're
+    /// in logical order, as shaped).
+    rtl: bool = false,
+    /// Glyphs turned 90° clockwise (vertical text), advancing down.
+    sideways: bool = false,
 };
 
 /// Decoded pixels: premultiplied BGRA, rows of `width * 4` bytes.

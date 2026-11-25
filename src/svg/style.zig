@@ -146,6 +146,8 @@ pub const Style = struct {
     preserve_space: bool = false,
     vertical: bool = false,
     rtl: bool = false,
+    /// unicode-bidi: bidi-override (the element's text takes its `direction` as is).
+    bidi_override: bool = false,
     crisp_edges: bool = false,
     /// `image-rendering: pixelated` (or optimizeSpeed, crisp-edges): nearest-neighbour.
     pixelated: bool = false,
@@ -567,7 +569,8 @@ pub const Styler = struct {
                     s.linear_interpolation = false;
                 } else return false;
             },
-            .font_stretch, .font_variant, .text_rendering, .isolation, .unicode_bidi => {},
+            .unicode_bidi => s.bidi_override = std.mem.eql(u8, ident orelse return false, "bidi-override") or std.mem.eql(u8, ident.?, "isolate-override"),
+            .font_stretch, .font_variant, .text_rendering, .isolation => {},
         }
         return true;
     }

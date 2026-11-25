@@ -22,6 +22,7 @@ pub const FONT_STYLE_NORMAL = 0;
 pub const FONT_STYLE_OBLIQUE = 1;
 pub const FONT_STYLE_ITALIC = 2;
 pub const READING_DIRECTION_LEFT_TO_RIGHT = 0;
+pub const READING_DIRECTION_RIGHT_TO_LEFT = 1;
 
 pub const FontMetrics = extern struct {
     design_units_per_em: u16,
@@ -231,7 +232,7 @@ pub const FontFace = extern struct {
     }
     /// Glyph outlines in DIPs (y down, origin on the baseline) into an
     /// ID2D1SimplifiedGeometrySink (`sink`).
-    pub fn glyphRunOutline(self: *FontFace, em_size: f32, glyphs: []const u16, advances: ?[]const f32, offsets: ?[]const d2d.GlyphOffset, sink: *anyopaque) Error!void {
+    pub fn glyphRunOutline(self: *FontFace, em_size: f32, glyphs: []const u16, advances: ?[]const f32, offsets: ?[]const d2d.GlyphOffset, sideways: bool, rtl: bool, sink: *anyopaque) Error!void {
         try check(self.vtbl.GetGlyphRunOutline(
             self,
             em_size,
@@ -239,8 +240,8 @@ pub const FontFace = extern struct {
             if (advances) |a| a.ptr else null,
             if (offsets) |o| o.ptr else null,
             @intCast(glyphs.len),
-            base.FALSE,
-            base.FALSE,
+            @intFromBool(sideways),
+            @intFromBool(rtl),
             sink,
         ));
     }
@@ -301,6 +302,8 @@ pub const TextAnalysisSource = extern struct {
     text: [*]const u16,
     len: u32,
     locale: base.WSTR = base.L("en-us"),
+    /// The paragraph's base direction (for AnalyzeBidi).
+    rtl: BOOL = base.FALSE,
 
     const Vtbl = extern struct {
         unk: IUnknownVtbl,
@@ -359,8 +362,8 @@ pub const TextAnalysisSource = extern struct {
         }
         return base.S_OK;
     }
-    fn getParagraphReadingDirection(_: *TextAnalysisSource) callconv(.winapi) u32 {
-        return READING_DIRECTION_LEFT_TO_RIGHT;
+    fn getParagraphReadingDirection(self: *TextAnalysisSource) callconv(.winapi) u32 {
+        return if (self.rtl != 0) READING_DIRECTION_RIGHT_TO_LEFT else READING_DIRECTION_LEFT_TO_RIGHT;
     }
     fn getLocaleName(self: *TextAnalysisSource, pos: u32, len: *u32, locale: *?base.WSTR) callconv(.winapi) HRESULT {
         len.* = if (pos < self.len) self.len - pos else 0;
@@ -390,7 +393,8 @@ pub const TextAnalyzer = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
         AnalyzeScript: *const fn (Self, *TextAnalysisSource, u32, u32, *TextAnalysisSink) callconv(.winapi) HRESULT, // 3
-        _p4: [3]Pad, // 4 AnalyzeBidi, 5 AnalyzeNumberSubstitution, 6 AnalyzeLineBreakpoints
+        AnalyzeBidi: *const fn (Self, *TextAnalysisSource, u32, u32, *TextAnalysisSink) callconv(.winapi) HRESULT, // 4
+        _p5: [2]Pad, // 5 AnalyzeNumberSubstitution, 6 AnalyzeLineBreakpoints
         GetGlyphs: *const fn (
             Self,
             [*]const u16, // text
@@ -435,15 +439,18 @@ pub const TextAnalyzer = extern struct {
     },
 };
 
-/// IDWriteTextAnalysisSink implemented in Zig: collects script runs from AnalyzeScript.
+/// IDWriteTextAnalysisSink implemented in Zig: collects script runs from AnalyzeScript and
+/// resolved levels from AnalyzeBidi.
 /// Lives on the stack; reference counting is ignored.
 pub const TextAnalysisSink = extern struct {
     vtbl: *const Vtbl = &vtable,
     runs: *std.ArrayList(Run),
     gpa: *const std.mem.Allocator,
+    bidi: ?*std.ArrayList(BidiRun) = null,
     failed: bool = false,
 
     pub const Run = struct { start: u32, len: u32, analysis: ScriptAnalysis };
+    pub const BidiRun = struct { start: u32, len: u32, level: u8 };
 
     const Vtbl = extern struct {
         unk: IUnknownVtbl,
@@ -458,7 +465,7 @@ pub const TextAnalysisSink = extern struct {
         .unk = .{ .QueryInterface = qi, .AddRef = one, .Release = one },
         .SetScriptAnalysis = setScript,
         .SetLineBreakpoints = ignore3,
-        .SetBidiLevel = ignoreBidi,
+        .SetBidiLevel = setBidi,
         .SetNumberSubstitution = ignoreNum,
     };
     fn qi(self: Self, riid: *const GUID, out: *?*anyopaque) callconv(.winapi) HRESULT {
@@ -482,7 +489,12 @@ pub const TextAnalysisSink = extern struct {
     fn ignore3(_: *TextAnalysisSink, _: u32, _: u32, _: *const anyopaque) callconv(.winapi) HRESULT {
         return base.S_OK;
     }
-    fn ignoreBidi(_: *TextAnalysisSink, _: u32, _: u32, _: u8, _: u8) callconv(.winapi) HRESULT {
+    fn setBidi(self: *TextAnalysisSink, pos: u32, len: u32, _: u8, resolved: u8) callconv(.winapi) HRESULT {
+        const list = self.bidi orelse return base.S_OK;
+        list.append(self.gpa.*, .{ .start = pos, .len = len, .level = resolved }) catch {
+            self.failed = true;
+            return base.E_OUTOFMEMORY;
+        };
         return base.S_OK;
     }
     fn ignoreNum(_: *TextAnalysisSink, _: u32, _: u32, _: ?*anyopaque) callconv(.winapi) HRESULT {

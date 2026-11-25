@@ -54,6 +54,8 @@ const Char = struct {
     stretch: f32 = 1,
     /// Sized by a textLength already (an inner one wins over an ancestor's).
     sized: bool = false,
+    /// Resolved bidi embedding level: odd is right to left.
+    level: u8 = 0,
     px: f32 = 0,
     py: f32 = 0,
     /// Vertical shift from baseline alignment, already in py.
@@ -442,6 +444,26 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         }
     }
 
+    // Chunks: absolute positions and textPath edges start new ones (SVG 2 §11.8.3).
+    {
+        var chunk: u32 = 0;
+        for (chars, 0..) |*ch, i| {
+            const left_path = i > 0 and chars[i - 1].path != null and ch.path == null;
+            if (i > 0 and (ch.x != null or (ch.y != null and ch.path == null) or ch.path_start or left_path)) chunk += 1;
+            ch.chunk = chunk;
+        }
+    }
+    // Bidi levels, each chunk a paragraph in the text's direction.
+    {
+        var cs: usize = 0;
+        while (cs < chars.len) {
+            var ce = cs + 1;
+            while (ce < chars.len and chars[ce].chunk == chars[cs].chunk) ce += 1;
+            try bidiLevels(b, chars[cs..ce], root_style.rtl);
+            cs = ce;
+        }
+    }
+
     // Fonts and glyphs.
     var face_cache: std.AutoHashMapUnmanaged(usize, *font.Face) = .empty;
     for (chars) |*ch| {
@@ -484,7 +506,6 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             }
         }
         ch.face = face;
-        if (isRtl(ch.cp)) b.reportOnceText(el, "bidi", "right-to-left text is not supported yet: drawn left to right, unreordered");
     }
 
     // Shaping: runs of one face and style with no explicit position inside them.
@@ -510,7 +531,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             } else try units.append(b.scratch, @intCast(ch.cp));
         }
         const st = run[0].style;
-        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning, .locale = st.lang });
+        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning, .locale = st.lang, .rtl = run[0].level & 1 == 1 });
         const base: u32 = @intCast(glyphs.items.len);
         try glyphs.appendSlice(b.scratch, shaped.glyphs);
         try advances.appendSlice(b.scratch, shaped.advances);
@@ -573,47 +594,58 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
     // Positions and chunks. Along a textPath, x is the distance along the path and y the
     // offset across it; chunks are finished (anchored, and mapped onto their path) as they
     // close, so text after a textPath can continue from where the path text ended.
+    // Each chunk is laid out in visual order (bidi reordering), dx/dy applying per character
+    // as it's reached.
     const paths = c.paths.items;
     var x: f32 = 0;
     var y: f32 = 0;
-    var chunk: u32 = 0;
-    var chunk_start: usize = 0;
     var before_path: draw.Point = .{ .x = 0, .y = 0 };
-    for (chars, 0..) |*ch, i| {
-        const left_path = i > 0 and chars[i - 1].path != null and ch.path == null;
-        if (i > 0 and (ch.x != null or (ch.y != null and ch.path == null) or ch.path_start or left_path)) {
-            const end = finishChunk(chars[chunk_start..i], paths);
-            if (left_path) {
-                // Continue where the path text ended, or, if none of it was drawn, where the
-                // text was before the textPath.
-                const e = end orelse before_path;
-                x = e.x;
-                y = e.y;
-            }
-            chunk += 1;
-            chunk_start = i;
+    var prev_end: ?draw.Point = null;
+    var order: std.ArrayList(usize) = .empty;
+    var i: usize = 0;
+    while (i < chars.len) {
+        var e = i + 1;
+        while (e < chars.len and chars[e].chunk == chars[i].chunk) e += 1;
+        const first = &chars[i];
+        if (i > 0 and chars[i - 1].path != null and first.path == null) {
+            // Continue where the path text ended, or, if none of it was drawn, where the
+            // text was before the textPath.
+            const p = prev_end orelse before_path;
+            x = p.x;
+            y = p.y;
         }
-        if (ch.path_start) {
+        if (first.path_start) {
             before_path = .{ .x = x, .y = y };
             x = 0;
-            paths[ch.path.?].y0 = y;
+            paths[first.path.?].y0 = y;
         }
-        if (ch.x) |v| x = v;
+        if (first.x) |v| x = v;
         // On a path, x is a distance along it and only dy moves across it: absolute y is
         // ignored (SVG 2 §11.8.3).
-        if (ch.y) |v| if (ch.path == null) {
+        if (first.y) |v| if (first.path == null) {
             y = v;
         };
-        x += ch.dx;
-        y += ch.dy;
-        ch.px = x;
-        ch.py = y + baselineShift(ch, root_style);
-        ch.chunk = chunk;
-        // letter-spacing applies per cluster (typographic character unit).
-        if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing + ch.extra;
-        if (ch.cp == ' ') x += ch.style.word_spacing;
+        const chunk = chars[i..e];
+        try visualOrder(b.scratch, chunk, &order);
+        for (order.items, 0..) |k, v| {
+            const ch = &chunk[k];
+            // dx and dy go by visual position within the chunk (as resvg does; the same
+            // as logical for left-to-right text).
+            x += chunk[v].dx;
+            y += chunk[v].dy;
+            ch.px = x;
+            ch.py = y + baselineShift(ch, root_style);
+            // letter-spacing applies per cluster (typographic character unit).
+            if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing + ch.extra;
+            if (ch.cp == ' ') x += ch.style.word_spacing;
+        }
+        // Its length for text-anchor: from the first glyph's start to the last one's end, in
+        // visual order (negative dx can make that less than its extent).
+        const v0 = chunk[order.items[0]];
+        const v1 = chunk[order.items[order.items.len - 1]];
+        prev_end = finishChunk(chunk, paths, @max(v1.px + v1.advance - v0.px, 0));
+        i = e;
     }
-    if (chars.len > 0) _ = finishChunk(chars[chunk_start..], paths);
 
     var box: ?Rect = null;
     for (chars) |ch| {
@@ -628,11 +660,9 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
 
 /// Applies text-anchor to a chunk (the anchor of its first character) and, for a chunk on a
 /// textPath, maps it onto the path. Returns where path text ended (for text after it).
-fn finishChunk(chunk: []Char, paths: []TextPath) ?draw.Point {
+fn finishChunk(chunk: []Char, paths: []TextPath, width: f32) ?draw.Point {
     if (chunk.len == 0) return null;
     const first = chunk[0];
-    const last = chunk[chunk.len - 1];
-    const width = last.px + last.advance - first.px;
     const shift: f32 = switch (first.style.text_anchor) {
         .start => if (first.style.rtl) -width else 0,
         .middle => -width / 2,
@@ -666,11 +696,72 @@ fn finishChunk(chunk: []Char, paths: []TextPath) ?draw.Point {
 fn sameRun(start: Char, c: Char) bool {
     // Shaping runs break only where shaping's inputs change. Positions (x, y, dx, dy, rotate)
     // apply to the shaped result, as browsers do, so "Te" keeps its kerning under dx.
-    if (c.face != start.face) return false;
+    if (c.face != start.face or c.level != start.level) return false;
+    // Right-to-left text is reordered within its chunk, so its runs stay inside one.
+    if (c.level & 1 == 1 and c.chunk != start.chunk) return false;
     const a = start.style;
     const b = c.style;
     return a.font_size == b.font_size and (a.letter_spacing == 0) == (b.letter_spacing == 0) and
         a.kerning == b.kerning and std.mem.eql(u8, a.lang, b.lang);
+}
+
+/// Resolves the bidi levels of a chunk (one paragraph). Skipped (all 0) for left-to-right
+/// text with no right-to-left characters.
+fn bidiLevels(b: *Builder, chunk: []Char, rtl: bool) build_mod.Error!void {
+    var needed = rtl;
+    for (chunk) |ch| {
+        if (isRtl(ch.cp) or ch.style.bidi_override) needed = true;
+    }
+    if (!needed) return;
+    var units: std.ArrayList(u16) = .empty;
+    const first_unit = try b.scratch.alloc(u32, chunk.len);
+    for (chunk, 0..) |ch, k| {
+        first_unit[k] = @intCast(units.items.len);
+        if (ch.cp >= 0x10000) {
+            const v = ch.cp - 0x10000;
+            try units.appendSlice(b.scratch, &.{ @intCast(0xD800 + (v >> 10)), @intCast(0xDC00 + (v & 0x3FF)) });
+        } else try units.append(b.scratch, @intCast(ch.cp));
+    }
+    const levels = try font.bidiLevels(b.fonts, b.scratch, units.items, rtl);
+    const para: u8 = @intFromBool(rtl);
+    for (chunk, 0..) |*ch, k| {
+        ch.level = levels[first_unit[k]];
+        // bidi-override: an embedding of the element's own direction, every character in it.
+        if (ch.style.bidi_override) {
+            const want_odd = ch.style.rtl;
+            ch.level = if ((para & 1 == 1) == want_odd) para + 2 else para + 1;
+        }
+    }
+}
+
+/// The visual order of a chunk's characters (UAX #9 rule L2): from the highest level down to
+/// the lowest odd one, every run at that level or above is reversed.
+fn visualOrder(a: std.mem.Allocator, chunk: []const Char, out: *std.ArrayList(usize)) build_mod.Error!void {
+    out.clearRetainingCapacity();
+    for (0..chunk.len) |k| try out.append(a, k);
+    var max: u8 = 0;
+    var min_odd: u8 = 255;
+    for (chunk) |ch| {
+        max = @max(max, ch.level);
+        if (ch.level & 1 == 1) min_odd = @min(min_odd, ch.level);
+    }
+    if (max == 0 or min_odd == 255) return;
+    const o = out.items;
+    var lvl = max;
+    while (lvl >= min_odd) : (lvl -= 1) {
+        var k: usize = 0;
+        while (k < o.len) {
+            if (chunk[o[k]].level < lvl) {
+                k += 1;
+                continue;
+            }
+            var j = k;
+            while (j < o.len and chunk[o[j]].level >= lvl) j += 1;
+            std.mem.reverse(usize, o[k..j]);
+            k = j;
+        }
+        if (lvl == 0) break;
+    }
 }
 
 /// Strong right-to-left characters (Hebrew, Arabic, Syriac, Thaana, N'Ko and their forms).
@@ -717,7 +808,7 @@ fn runEnd(chars: []const Char, i: usize) usize {
     while (j < chars.len) : (j += 1) {
         const a = chars[j - 1];
         const c = chars[j];
-        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden or c.stretch != a.stretch) break;
+        if (c.face != a.face or c.style != a.style or c.py != a.py or c.chunk != a.chunk or c.hidden or c.stretch != a.stretch or c.level != a.level) break;
         if (c.rotate != null and c.rotate.? != 0) break;
     }
     return j;
@@ -749,16 +840,19 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
         const glyph_ids = try a.alloc(u16, count);
         const advances = try a.alloc(f32, count);
         const offsets = try a.alloc(draw.GlyphOffset, count);
+        // A right-to-left run is drawn from its right end, glyphs in logical order going left.
+        const rtl = run[0].level & 1 == 1;
         var gi: usize = 0;
         for (run, 0..) |ch, k| {
             if (ch.gn == 0) continue;
-            // The next cluster in this run, whose position the advances must reach.
-            var next_px: ?f32 = null;
+            // Where the next cluster in this run starts (its left edge, or for right-to-left
+            // text its right edge): the advances must reach it.
+            var next: ?f32 = null;
             for (run[k + 1 ..]) |nx| if (nx.gn > 0) {
-                next_px = nx.px;
+                next = if (rtl) nx.px + nx.advance else nx.px;
                 break;
             };
-            var x = ch.px;
+            var x = if (rtl) ch.px + ch.advance else ch.px;
             for (0..ch.gn) |q| {
                 const src = ch.g0 + q;
                 glyph_ids[gi] = lay.glyphs[src];
@@ -766,33 +860,33 @@ pub fn render(b: *Builder, el: u32, s: *const Style, m: Matrix) build_mod.Error!
                 // In user space, then into the run's space (scaled by its stretch).
                 var adv = lay.advances[src] * ch.stretch;
                 if (q + 1 == ch.gn) {
-                    if (next_px) |np| adv = np - x;
+                    if (next) |np| adv = if (rtl) x - np else np - x;
                 }
                 advances[gi] = adv / ch.stretch;
-                x += adv;
+                x += if (rtl) -adv else adv;
                 gi += 1;
             }
         }
-        var origin: draw.Point = .{ .x = run[0].px, .y = run[0].py };
+        var origin: draw.Point = .{ .x = run[0].px + if (rtl) run[0].advance else 0, .y = run[0].py };
         var tm = m;
-        if (run[0].rotate) |r| if (r != 0) {
-            tm = m.pre(Matrix.translate(origin.x, origin.y)).pre(Matrix.rotate(r));
-            origin = .{ .x = 0, .y = 0 };
-        };
-        if (run[0].stretch != 1) {
-            tm = tm.pre(Matrix.translate(origin.x, origin.y)).pre(Matrix.scale(run[0].stretch, 1));
-            origin = .{ .x = 0, .y = 0 };
+        const rotated = run[0].rotate != null and run[0].rotate.? != 0;
+        if (rotated or run[0].stretch != 1) {
+            // The glyphs' own space: rotated about, and stretched from, the left edge.
+            tm = m.pre(Matrix.translate(run[0].px, run[0].py));
+            if (rotated) tm = tm.pre(Matrix.rotate(run[0].rotate.?));
+            if (run[0].stretch != 1) tm = tm.pre(Matrix.scale(run[0].stretch, 1));
+            origin = .{ .x = if (rtl) run[0].advance / run[0].stretch else 0, .y = 0 };
         }
         for (st.paint_order) |item| switch (item) {
             .fill => if (try b.paintFor(st.fill, st, lay.bbox, el, m)) |user_paint| {
                 const paint = try b.localPaint(user_paint, m, tm);
                 const face_index = try b.d.addFace(run[0].face.face);
-                const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets });
+                const ri = try b.d.addRun(.{ .face = face_index, .em_size = st.font_size, .origin = origin, .glyphs = glyph_ids, .advances = advances, .offsets = offsets, .rtl = rtl });
                 try b.d.add(.{ .glyphs = .{ .run = ri, .paint = paint, .opacity = st.fill_opacity, .transform = tm } });
             },
             .stroke => if (st.stroke != .none) {
                 b.pb.reset();
-                try font.outline(run[0].face.face, st.font_size, glyph_ids, advances, offsets, b.gpa, &b.pb, Matrix.translate(origin.x, origin.y));
+                try font.outline(run[0].face.face, st.font_size, glyph_ids, advances, offsets, b.gpa, &b.pb, Matrix.translate(origin.x, origin.y), .{ .rtl = rtl });
                 if (b.pb.verbs.items.len == 0) continue;
                 const path = try b.pb.finish(a, .nonzero);
                 const pi = try b.d.addPath(path);
@@ -853,9 +947,16 @@ fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, la
                 const rotated = ch.rotate != null and ch.rotate.? != 0;
                 if (!rotated) {
                     if (pending) |*p| {
-                        if (@abs(p.x1 - ch.px) < 0.01 and p.y == ch.py and p.top == top and p.h == h) {
-                            p.x1 = ch.px + w;
-                            continue;
+                        if (p.y == ch.py and p.top == top and p.h == h) {
+                            if (@abs(p.x1 - ch.px) < 0.01) {
+                                p.x1 = ch.px + w;
+                                continue;
+                            }
+                            // Right-to-left text: the next character is to the left.
+                            if (@abs(ch.px + w - p.x0) < 0.01) {
+                                p.x0 = ch.px;
+                                continue;
+                            }
                         }
                         try decorationRect(b, Matrix.translate(0, p.y), p.x0, p.x1 - p.x0, p.top, p.h);
                     }
@@ -905,8 +1006,26 @@ pub fn outlinePath(b: *Builder, el: u32, s: *const Style) build_mod.Error!?u32 {
         const g = lay.glyphs[ch.g0..][0..ch.gn];
         const adv = lay.advances[ch.g0..][0..ch.gn];
         const off = lay.offsets[ch.g0..][0..ch.gn];
-        try font.outline(ch.face.face, ch.style.font_size, g, adv, off, b.gpa, &all, m);
+        const rtl = ch.level & 1 == 1;
+        if (rtl) {
+            var w: f32 = 0;
+            for (adv) |v| w += v;
+            m = m.pre(Matrix.translate(w, 0));
+        }
+        try font.outline(ch.face.face, ch.style.font_size, g, adv, off, b.gpa, &all, m, .{ .rtl = rtl });
     }
     if (all.verbs.items.len == 0) return null;
     return try b.d.addPath(try all.finish(b.alloc(), s.clip_rule));
+}
+
+test "visual order reverses right-to-left runs, nested levels included" {
+    const st: Style = .{};
+    var chars: [6]Char = undefined;
+    const levels = [_]u8{ 0, 1, 1, 2, 2, 0 }; // a, two RTL letters, two digits inside them, b
+    for (&chars, levels) |*c, l| c.* = .{ .cp = 'x', .style = &st, .el = 0, .level = l };
+    var order: std.ArrayList(usize) = .empty;
+    defer order.deinit(std.testing.allocator);
+    try visualOrder(std.testing.allocator, &chars, &order);
+    // Level 2 is reversed, then levels >= 1 together: the digits keep their order.
+    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 4, 2, 1, 5 }, order.items);
 }

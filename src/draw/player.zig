@@ -373,6 +373,8 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 .glyph_indices = run.glyphs.ptr,
                 .glyph_advances = run.advances.ptr,
                 .glyph_offsets = if (run.offsets.len == 0) null else run.offsets.ptr,
+                .is_sideways = @intFromBool(run.sideways),
+                .bidi_level = @intFromBool(run.rtl),
             }, b);
         },
         .image => |im| {
