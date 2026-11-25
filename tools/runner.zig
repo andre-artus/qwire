@@ -80,6 +80,9 @@ pub const Env = struct {
     io: std.Io,
     out: *std.Io.Writer,
     ctx: *svg.Context,
+    /// For the resvg suite: generic families mapped as resvg's test harness maps them, so
+    /// renders are comparable with its references.
+    resvg_ctx: *svg.Context,
     renderer: *draw.Renderer,
     wic: *win.wic.Factory,
     repo_abs: []const u8,
@@ -301,7 +304,7 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
     };
     defer doc.deinit();
     var files = FileResolver.forFile(env.io, t.file);
-    var pix = svg.renderToPixels(env.gpa, env.ctx, env.renderer, &doc, .{
+    var pix = svg.renderToPixels(env.gpa, if (t.suite == .resvg) env.resvg_ctx else env.ctx, env.renderer, &doc, .{
         .theme = .{ .color_scheme = if (t.dark) .dark else .light },
         .width = t.width,
         .diagnostics = &diags,

@@ -13,6 +13,7 @@ const attrs = @import("attrs.zig");
 const document = @import("document.zig");
 const style_mod = @import("style.zig");
 const text = @import("text.zig");
+const filters = @import("filters.zig");
 const Document = document.Document;
 const Style = style_mod.Style;
 const Tag = names.Tag;
@@ -120,11 +121,11 @@ pub const Builder = struct {
         return b.d.allocator();
     }
 
-    fn loc(b: *const Builder, el: u32) diag.Location {
+    pub fn loc(b: *const Builder, el: u32) diag.Location {
         return b.doc.location(el);
     }
 
-    fn reportOnce(b: *Builder, kind: diag.Kind, l: diag.Location, key: []const u8, comptime fmt: []const u8, args: anytype) void {
+    pub fn reportOnce(b: *Builder, kind: diag.Kind, l: diag.Location, key: []const u8, comptime fmt: []const u8, args: anytype) void {
         if (b.reported.contains(key)) return;
         b.reported.put(b.scratch, b.scratch.dupe(u8, key) catch return, {}) catch return;
         diag.report(b.diags, kind, l, fmt, args);
@@ -256,9 +257,19 @@ pub const Builder = struct {
         const m = ctm.pre(b.transformAttr(el, &s));
         if (!m.isFinite()) return;
 
-        if (s.filter) b.reportOnce(.unsupported, b.loc(el), "filter", "filters are not supported yet; drawn unfiltered", .{});
+        // Filter first (it decides whether the element is drawn at all), applied inside the
+        // group: filter, then clipping, masking and opacity (Filter Effects §5).
+        var filter_index: ?u32 = null;
+        if (s.filter) |fid| switch (try filters.build(b, fid, el, &s)) {
+            .unfiltered => {},
+            .hidden => return,
+            .filter => |fi| filter_index = fi,
+        };
+        if (s.filter_functions) b.reportOnce(.unsupported, b.loc(el), "filter-functions", "CSS filter functions (blur(), drop-shadow()...) are not supported yet; drawn unfiltered", .{});
         const grouped = try b.pushGroup(el, &s, m);
         defer if (grouped) b.d.add(.pop) catch {};
+        if (filter_index) |fi| try b.d.add(.{ .push_filter = .{ .filter = fi, .transform = m } });
+        defer if (filter_index != null) b.d.add(.pop_filter) catch {};
 
         switch (tag) {
             .svg => try b.renderViewport(el, &s, m, null, null),

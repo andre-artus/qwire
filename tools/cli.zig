@@ -237,11 +237,21 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
 
     var ctx = try svg.Context.init(gpa, .{});
     defer ctx.deinit();
+    // resvg's harness (crates/resvg/tests/integration/main.rs) maps the generic families to
+    // its test fonts; install them (crates/resvg/tests/fonts) for comparable text.
+    var resvg_ctx = try svg.Context.init(gpa, .{ .generic = .{
+        .serif = "Noto Serif",
+        .sans_serif = "Noto Sans",
+        .monospace = "Noto Mono",
+        .cursive = "Yellowtail",
+        .fantasy = "Sedgwick Ave Display",
+    } });
+    defer resvg_ctx.deinit();
     var renderer = try draw.Renderer.init(.{});
     defer renderer.deinit();
     const wic = try win.wic.Factory.create();
     defer win.release(wic);
-    var env: runner.Env = .{ .gpa = gpa, .arena = arena, .io = io, .out = out, .ctx = &ctx, .renderer = &renderer, .wic = wic, .repo_abs = repo_abs };
+    var env: runner.Env = .{ .gpa = gpa, .arena = arena, .io = io, .out = out, .ctx = &ctx, .resvg_ctx = &resvg_ctx, .renderer = &renderer, .wic = wic, .repo_abs = repo_abs };
     if (std.mem.eql(u8, cmd, "run")) return runner.run(&env, cfg);
     if (std.mem.eql(u8, cmd, "refs")) return runner.captureReferences(&env, cfg);
     const p = approve_path orelse {

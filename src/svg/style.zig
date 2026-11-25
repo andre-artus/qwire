@@ -88,13 +88,21 @@ pub const Style = struct {
     pixelated: bool = false,
     /// `font-kerning: none` turns kerning off.
     kerning: bool = true,
+    /// color-interpolation-filters: linearRGB (initial) or sRGB.
+    linear_filters: bool = true,
     // ---- not inherited
     opacity: f32 = 1,
     display: bool = true,
     overflow: ?Overflow = null,
     clip_path: ?[]const u8 = null,
     mask: ?[]const u8 = null,
-    filter: bool = false,
+    /// `filter: url(#id)`.
+    filter: ?[]const u8 = null,
+    /// CSS filter functions (blur(), drop-shadow()...): not supported yet.
+    filter_functions: bool = false,
+    flood_color: css.Color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } },
+    flood_opacity: f32 = 1,
+    lighting_color: css.Color = .{ .rgba = .{ .r = 1, .g = 1, .b = 1 } },
     stop_color: css.Color = .{ .rgba = .{ .r = 0, .g = 0, .b = 0 } },
     stop_opacity: f32 = 1,
     baseline_shift: BaselineShift = .baseline,
@@ -111,7 +119,7 @@ pub const Style = struct {
     fn inheritFrom(parent: *const Style) Style {
         var s = parent.*;
         const initial: Style = .{};
-        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "filter", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+        inline for (.{ "opacity", "display", "overflow", "clip_path", "mask", "filter", "filter_functions", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
             @field(s, f) = @field(initial, f);
         }
         return s;
@@ -333,7 +341,7 @@ pub const Styler = struct {
             .stroke_opacity => s.stroke_opacity = opacityValue(t) orelse return false,
             .opacity => s.opacity = opacityValue(t) orelse return false,
             .stop_opacity => s.stop_opacity = opacityValue(t) orelse return false,
-            .flood_opacity => _ = opacityValue(t) orelse return false,
+            .flood_opacity => s.flood_opacity = opacityValue(t) orelse return false,
             .fill_rule => s.fill_rule = fillRule(ident) orelse return false,
             .clip_rule => s.clip_rule = fillRule(ident) orelse return false,
             .stroke_width => {
@@ -428,9 +436,27 @@ pub const Styler = struct {
                 self.reportOnce(.unsupported, loc, "mask-image", "mask images are not supported; drawn unmasked", .{});
                 return true;
             }),
-            .filter => s.filter = !(ident != null and std.mem.eql(u8, ident.?, "none")),
+            .filter => {
+                s.filter = null;
+                s.filter_functions = false;
+                if (ident != null and std.mem.eql(u8, ident.?, "none")) return true;
+                if (urlRef(t)) |id| {
+                    s.filter = id;
+                } else {
+                    s.filter_functions = true;
+                }
+            },
             .stop_color => s.stop_color = css.values.parseColor(t, s.scheme) orelse return false,
-            .flood_color, .lighting_color => _ = css.values.parseColor(t, s.scheme) orelse return false,
+            .flood_color => s.flood_color = css.values.parseColor(t, s.scheme) orelse return false,
+            .lighting_color => s.lighting_color = css.values.parseColor(t, s.scheme) orelse return false,
+            .color_interpolation_filters => {
+                const v = ident orelse return false;
+                if (std.mem.eql(u8, v, "sRGB")) {
+                    s.linear_filters = false;
+                } else if (std.mem.eql(u8, v, "linearRGB") or std.mem.eql(u8, v, "auto")) {
+                    s.linear_filters = true;
+                } else return false;
+            },
             .vector_effect => {
                 const v = ident orelse return false;
                 s.non_scaling_stroke = std.mem.eql(u8, v, "non-scaling-stroke");
@@ -454,7 +480,7 @@ pub const Styler = struct {
                 if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "normal") and !std.mem.eql(u8, v, "none")) return false;
                 s.kerning = !std.mem.eql(u8, v, "none");
             },
-            .font_stretch, .font_variant, .text_rendering, .color_interpolation, .color_interpolation_filters, .isolation, .unicode_bidi, .mask_type => {},
+            .font_stretch, .font_variant, .text_rendering, .color_interpolation, .isolation, .unicode_bidi, .mask_type => {},
         }
         return true;
     }
@@ -554,6 +580,10 @@ fn styleField(comptime p: Property) []const u8 {
         .shape_rendering => "crisp_edges",
         .image_rendering => "pixelated",
         .font_kerning => "kerning",
+        .color_interpolation_filters => "linear_filters",
+        .flood_color => "flood_color",
+        .flood_opacity => "flood_opacity",
+        .lighting_color => "lighting_color",
         else => "",
     };
 }

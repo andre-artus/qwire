@@ -5,6 +5,7 @@ const win = @import("win");
 const d2d = win.d2d;
 const dr = @import("drawing.zig");
 const g = @import("geometry.zig");
+const filter = @import("filter.zig");
 
 pub const Error = d2d.Error || error{OutOfMemory};
 
@@ -232,11 +233,52 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
     // ClearType is wrong for transformed or composited text.
     dc.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
+    var aux: Aux = .{};
+    defer aux.deinit();
     var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa };
+    try playRange(&s, 0, d.commands.items.len, &aux, 0);
+}
+
+/// Device contexts for recording filtered content, one per nesting level (a context that is
+/// recording can't record another list at the same time).
+const Aux = struct {
+    dcs: [8]?*d2d.DeviceContext = @splat(null),
+    fn get(self: *Aux, main: *d2d.DeviceContext, level: usize) Error!?*d2d.DeviceContext {
+        if (level >= self.dcs.len) return null;
+        if (self.dcs[level]) |x| return x;
+        const dev = main.device();
+        defer win.release(dev);
+        const c = try dev.createDeviceContext();
+        c.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        self.dcs[level] = c;
+        return c;
+    }
+    fn deinit(self: *Aux) void {
+        for (self.dcs) |x| if (x) |c| win.release(c);
+    }
+};
+
+fn matchingPop(cmds: []const dr.Command, open: usize) usize {
+    var depth: usize = 0;
+    var i = open;
+    while (i < cmds.len) : (i += 1) switch (cmds[i]) {
+        .push_filter => depth += 1,
+        .pop_filter => {
+            depth -= 1;
+            if (depth == 0) return i;
+        },
+        else => {},
+    };
+    return cmds.len;
+}
+
+fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!void {
+    const d = s.d;
+    const dc = s.dc;
     var depth: u32 = 0;
     defer while (depth > 0) : (depth -= 1) dc.popLayer();
-
-    for (d.commands.items) |cmd| switch (cmd) {
+    var i = from;
+    while (i < to) : (i += 1) switch (d.commands.items[i]) {
         .fill => |f| {
             const geo = try s.path(f.path);
             const b = try s.brush(f.paint, f.opacity, .identity);
@@ -249,7 +291,7 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
             const style = try s.strokeStyle(st.stroke);
             if (stroke.non_scaling) {
                 // Stroke in the drawing's coordinates: transform the geometry, not the pen.
-                const geo = try factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
+                const geo = try s.factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
                 defer win.release(geo);
                 const b = try s.brush(st.paint, st.opacity, st.transform);
                 defer win.release(b);
@@ -297,6 +339,34 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
             dc.popLayer();
             depth -= 1;
         },
+        .push_filter => |fg| {
+            const close = @min(matchingPop(d.commands.items, i), to);
+            defer i = close;
+            const rec = try aux.get(dc, level) orelse {
+                // Nested too deep: draw the content unfiltered.
+                try playRange(s, i + 1, close, aux, level);
+                continue;
+            };
+            // Record the content (device space) into a command list...
+            const list = try rec.createCommandList();
+            defer win.release(list);
+            rec.setTarget(list.image());
+            rec.beginDraw();
+            var sub = s.*;
+            sub.dc = rec;
+            const recorded = playRange(&sub, i + 1, close, aux, level + 1);
+            rec.endDraw() catch {};
+            rec.setTarget(null);
+            try recorded;
+            try list.close();
+            // ...and draw it through the filter's effect graph.
+            var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = fg.transform.then(s.base) };
+            defer graph.release();
+            const output = try graph.build(&d.filters.items[fg.filter], list.image());
+            dc.setTransform(.identity);
+            dc.drawImage(output);
+        },
+        .pop_filter => {},
     };
 }
 

@@ -366,9 +366,12 @@ pub const DeviceContext = extern struct {
         SetDpi: *const fn (Self, f32, f32) callconv(.winapi) void, // 51
         _p52: [5]Pad, // 52 GetDpi .. 56 IsSupported
         CreateBitmap: *const fn (Self, SizeU, ?*const anyopaque, u32, *const BitmapProperties1, *?*Bitmap1) callconv(.winapi) HRESULT, // 57
-        _p58: [9]Pad, // 58 CreateBitmapFromWicBitmap .. 66 CreateBitmapBrush
+        _p58: [5]Pad, // 58 CreateBitmapFromWicBitmap .. 62 CreateBitmapFromDxgiSurface
+        CreateEffect: *const fn (Self, *const GUID, *?*Effect) callconv(.winapi) HRESULT, // 63
+        _p64: [3]Pad, // 64 CreateGradientStopCollection, 65 CreateImageBrush, 66 CreateBitmapBrush
         CreateCommandList: *const fn (Self, *?*CommandList) callconv(.winapi) HRESULT, // 67
-        _p68: [6]Pad, // 68 IsDxgiFormatSupported .. 73 GetDevice
+        _p68: [5]Pad, // 68 IsDxgiFormatSupported .. 72 GetGlyphRunWorldBounds
+        GetDevice: *const fn (Self, *?*Device) callconv(.winapi) void, // 73
         SetTarget: *const fn (Self, ?*Image) callconv(.winapi) void, // 74
         GetTarget: *const fn (Self, *?*Image) callconv(.winapi) void, // 75
         _p76: [7]Pad, // 76 SetRenderingControls .. 82 DrawGlyphRun (with description)
@@ -471,6 +474,17 @@ pub const DeviceContext = extern struct {
     pub fn drawBitmap(self: *DeviceContext, b: *Bitmap1, dest: RectF, opacity: f32, nearest: bool) void {
         self.vtbl.DrawBitmap(self, b, &dest, opacity, if (nearest) 0 else 1, null);
     }
+    pub fn createEffect(self: *DeviceContext, clsid: *const GUID) Error!*Effect {
+        var out: ?*Effect = null;
+        try check(self.vtbl.CreateEffect(self, clsid, &out));
+        return out.?;
+    }
+    /// The device (AddRef'd: release it).
+    pub fn device(self: *DeviceContext) *Device {
+        var out: ?*Device = null;
+        self.vtbl.GetDevice(self, &out);
+        return out.?;
+    }
     pub fn createCommandList(self: *DeviceContext) Error!*CommandList {
         var out: ?*CommandList = null;
         try check(self.vtbl.CreateCommandList(self, &out));
@@ -489,6 +503,75 @@ pub const DeviceContext = extern struct {
         self.vtbl.DrawImage(self, img, null, null, INTERPOLATION_MODE_LINEAR, COMPOSITE_MODE_SOURCE_OVER);
     }
 };
+
+// ---------------------------------------------------------------- effects
+
+/// ID2D1Effect (with ID2D1Properties' SetValue).
+pub const Effect = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [6]Pad, // 3 GetPropertyCount .. 8 SetValueByName
+        SetValue: *const fn (Self, u32, u32, [*]const u8, u32) callconv(.winapi) HRESULT, // 9
+        _p10: [4]Pad, // 10 GetValueByName .. 13 GetSubProperties
+        SetInput: *const fn (Self, u32, ?*Image, BOOL) callconv(.winapi) void, // 14
+        SetInputCount: *const fn (Self, u32) callconv(.winapi) HRESULT, // 15
+        _p16: [2]Pad, // 16 GetInput, 17 GetInputCount
+        GetOutput: *const fn (Self, *?*Image) callconv(.winapi) void, // 18
+    },
+    /// Sets property `index` from any plain value (f32, u32, structs, arrays).
+    pub fn set(self: *Effect, index: u32, value: anytype) Error!void {
+        const bytes = std.mem.asBytes(&value);
+        try check(self.vtbl.SetValue(self, index, 0, bytes.ptr, @intCast(bytes.len)));
+    }
+    pub fn setSlice(self: *Effect, index: u32, values: []const f32) Error!void {
+        const bytes = std.mem.sliceAsBytes(values);
+        try check(self.vtbl.SetValue(self, index, 0, bytes.ptr, @intCast(bytes.len)));
+    }
+    pub fn setInput(self: *Effect, index: u32, img: ?*Image) void {
+        self.vtbl.SetInput(self, index, img, base.FALSE);
+    }
+    pub fn setInputCount(self: *Effect, n: u32) Error!void {
+        try check(self.vtbl.SetInputCount(self, n));
+    }
+    /// The output image (AddRef'd: release it).
+    pub fn output(self: *Effect) *Image {
+        var out: ?*Image = null;
+        self.vtbl.GetOutput(self, &out);
+        return out.?;
+    }
+};
+
+/// Built-in effect CLSIDs (d2d1effects.h).
+pub const CLSID = struct {
+    pub const GaussianBlur = GUID.parse("1feb6d69-2fe6-4ac9-8c58-1d7f93e7a6a5");
+    pub const DirectionalBlur = GUID.parse("174319a6-58e9-49b2-bb63-caf2c811a3db");
+    pub const Flood = GUID.parse("61c23c20-ae69-4d8e-94cf-50078df638f2");
+    pub const Composite = GUID.parse("48fc9f51-f6ac-48f1-8b58-3b28ac46f76d");
+    pub const ArithmeticComposite = GUID.parse("fc151437-049a-4784-a24a-f1c4daf20987");
+    pub const Blend = GUID.parse("81c5b77b-13f8-4cdd-ad20-c890547ac65d");
+    pub const ColorMatrix = GUID.parse("921f03d6-641c-47df-852d-b4bb6153ae11");
+    pub const AffineTransform2D = GUID.parse("6aa97485-6354-4cfc-908c-e4a74f62c96c");
+    pub const Crop = GUID.parse("e23f7110-0e9a-4324-af47-6a2c0c46f35b");
+    pub const Morphology = GUID.parse("eae6c40d-626a-4c2d-bfcb-391001abe202");
+    pub const Turbulence = GUID.parse("cf2bb6ae-889a-4ad7-ba29-a2fd732c9fc9");
+    pub const DisplacementMap = GUID.parse("edc48364-0417-4111-9450-43845fa9f890");
+    pub const Tile = GUID.parse("b0784138-3b76-4bc5-b13b-0fa2ad02659f");
+    pub const TableTransfer = GUID.parse("5bf818c3-5e43-48cb-b631-868396d6a1d4");
+    pub const DiscreteTransfer = GUID.parse("90866fcd-488e-454b-af06-e5041b66c36c");
+    pub const LinearTransfer = GUID.parse("ad47c8fd-63ef-4acc-9b51-67979c036c06");
+    pub const GammaTransfer = GUID.parse("409444c4-c419-41a0-b0c1-8cd0c0a18e42");
+    pub const ConvolveMatrix = GUID.parse("407f8c08-5533-4331-a341-23cc3877843e");
+    pub const DistantDiffuse = GUID.parse("3e7efd62-a32d-46d4-a83c-5278889ac954");
+    pub const DistantSpecular = GUID.parse("428c1ee5-77b8-4450-8ab5-72219c21abda");
+    pub const PointDiffuse = GUID.parse("b9e303c3-c08c-4f91-8b7b-38656bc48c20");
+    pub const PointSpecular = GUID.parse("09c3ca26-3ae2-4f09-9ebc-ed3865d53f22");
+    pub const SpotDiffuse = GUID.parse("818a1105-7932-44f4-aa86-08ae7b2f2c93");
+    pub const SpotSpecular = GUID.parse("edae421e-7654-4a37-9db8-71acc1beb3c1");
+};
+
+pub const Vector2 = extern struct { x: f32, y: f32 };
+pub const Vector3 = extern struct { x: f32, y: f32, z: f32 };
+pub const Vector4 = extern struct { x: f32, y: f32, z: f32, w: f32 };
 
 // ---------------------------------------------------------------- Direct3D 11 (for WARP devices)
 pub extern "d3d11" fn D3D11CreateDevice(

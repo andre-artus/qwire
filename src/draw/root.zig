@@ -29,6 +29,8 @@ pub const GlyphOffset = drawing.GlyphOffset;
 pub const Clip = drawing.Clip;
 pub const ClipItem = drawing.ClipItem;
 pub const Command = drawing.Command;
+pub const filter = drawing.filter;
+pub const Filter = filter.Filter;
 
 pub const Renderer = warp.Renderer;
 pub const Pixmap = warp.Pixmap;
@@ -38,4 +40,5 @@ test {
     _ = drawing;
     _ = player;
     _ = warp;
+    _ = filter;
 }

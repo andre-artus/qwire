@@ -293,3 +293,26 @@ test "text is shaped: kerning narrows the line, font-kerning: none turns it off"
     try testing.expect(kerned > unkerned + 5);
     try testing.expect(!f.diags.has(.invalid_value));
 }
+
+test "filters: flood, offset, composite, blur and an empty filter" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<filter id='shadow' x='0' y='0' width='20' height='20' filterUnits='userSpaceOnUse'>
+        \\  <feFlood flood-color='blue'/><feComposite in2='SourceAlpha' operator='in'/>
+        \\  <feOffset dx='6'/><feMerge><feMergeNode/><feMergeNode in='SourceGraphic'/></feMerge>
+        \\</filter>
+        \\<filter id='blur'><feGaussianBlur stdDeviation='2'/></filter>
+        \\<filter id='empty'/>
+        \\<rect width='6' height='6' fill='red' filter='url(#shadow)'/>
+        \\<rect x='4' y='12' width='8' height='8' fill='black' filter='url(#blur)'/>
+        \\<rect x='14' y='14' width='6' height='6' fill='lime' filter='url(#empty)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 2, 2)); // the source on top
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 9, 2)); // its blue copy, offset by 6
+    const blurred = px(p, 12, 16); // just outside the rect: blur spreads ink here
+    try testing.expect(blurred[3] > 20 and blurred[3] < 200);
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 17, 17)); // an empty filter hides the element
+}

@@ -6,6 +6,7 @@ const std = @import("std");
 const win = @import("win");
 const g = @import("geometry.zig");
 const player = @import("player.zig");
+pub const filter = @import("filter.zig");
 
 pub const Point = g.Point;
 pub const Matrix = g.Matrix;
@@ -114,6 +115,9 @@ pub const Command = union(enum) {
     /// Starts a group composited as a whole: with opacity and/or a clip. Balanced by `pop`.
     push: Group,
     pop,
+    /// Starts content that a filter applies to. Balanced by `pop_filter`.
+    push_filter: FilterGroup,
+    pop_filter,
 
     pub const Fill = struct { path: u32, paint: Paint, opacity: f32 = 1, transform: Matrix = .identity };
     pub const StrokeCmd = struct { path: u32, paint: Paint, opacity: f32 = 1, stroke: u32, transform: Matrix = .identity };
@@ -126,6 +130,12 @@ pub const Command = union(enum) {
         opacity: f32 = 1,
         /// Nearest-neighbour sampling (`image-rendering: pixelated`).
         nearest: bool = false,
+        transform: Matrix = .identity,
+    };
+    pub const FilterGroup = struct {
+        /// Index into `Drawing.filters`.
+        filter: u32,
+        /// The filtered element's user space (where the filter's numbers are).
         transform: Matrix = .identity,
     };
     pub const Group = struct {
@@ -149,6 +159,7 @@ pub const Drawing = struct {
     clips: std.ArrayList(Clip) = .empty,
     runs: std.ArrayList(GlyphRun) = .empty,
     images: std.ArrayList(Image) = .empty,
+    filters: std.ArrayList(filter.Filter) = .empty,
     /// IDWriteFontFace pointers, AddRef'd; released by deinit.
     faces: std.ArrayList(*win.dwrite.FontFace) = .empty,
     /// Device-independent Direct2D resources made by the player, reused across draws.
@@ -185,6 +196,10 @@ pub const Drawing = struct {
     pub fn addClip(self: *Drawing, c: Clip) !u32 {
         try self.clips.append(self.allocator(), c);
         return @intCast(self.clips.items.len - 1);
+    }
+    pub fn addFilter(self: *Drawing, f: filter.Filter) !u32 {
+        try self.filters.append(self.allocator(), f);
+        return @intCast(self.filters.items.len - 1);
     }
     pub fn addImage(self: *Drawing, img: Image) !u32 {
         try self.images.append(self.allocator(), img);

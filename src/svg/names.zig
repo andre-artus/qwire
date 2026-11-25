@@ -66,6 +66,14 @@ pub const Tag = enum(u8) {
     feSpecularLighting,
     feTile,
     feTurbulence,
+    feFuncR,
+    feFuncG,
+    feFuncB,
+    feFuncA,
+    feMergeNode,
+    feDistantLight,
+    fePointLight,
+    feSpotLight,
 
     pub fn fromName(name: []const u8) Tag {
         return std.meta.stringToEnum(Tag, name) orelse .unknown;
@@ -88,6 +96,7 @@ pub const Tag = enum(u8) {
     pub fn isNeverRendered(t: Tag) bool {
         return switch (t) {
             .defs, .symbol, .linearGradient, .radialGradient, .stop, .pattern, .clipPath, .mask, .marker, .style, .title, .desc, .metadata, .filter, .script, .view, .cursor, .font, .hatch, .meshgradient, .animate, .animateMotion, .animateTransform, .set, .mpath => true,
+            .feFuncR, .feFuncG, .feFuncB, .feFuncA, .feMergeNode, .feDistantLight, .fePointLight, .feSpotLight => true,
             else => false,
         };
     }
