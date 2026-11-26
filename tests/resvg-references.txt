@@ -1,0 +1,51 @@
+# resvg suite tests also compared with browsers: `qwire refs --resvg` captures Edge (Blink)
+# and Firefox (Gecko) renderings of them.
+#
+#   <test id>  [spec=<references>]  # reason
+#
+# spec= names the references that follow the spec (or its latest revision) for that test:
+# resvg, edge, firefox, or none. Only those count in the score; with spec=none the test is
+# judged on review. Without spec=, every reference counts (not yet decided, or the spec
+# leaves it open). The review page's "references disagree" view shows where they differ.
+
+# Not run by resvg's own harness (integration/render.rs): their PNGs aren't resvg renderings.
+structure/svg/not-UTF-8-encoding                        spec=edge,firefox
+structure/svg/no-size                                   spec=edge,firefox
+structure/svg/zero-size                                 spec=edge,firefox  # zero size disables rendering
+structure/svg/negative-size                             spec=edge,firefox
+paint-servers/radialGradient/focal-point-correction     spec=edge,firefox  # SVG 2: a cone, no correction
+filters/feMorphology/huge-radius                        spec=edge,firefox
+
+# resvg differs from the spec; both browsers follow it.
+painting/fill/rgba-0-127-0-50percent                    spec=edge,firefox  # rgba(0, 127, 0, 50%): half-transparent green (resvg: black)
+text/font-size/named-value                              spec=edge,firefox  # medium is 16 px (resvg: 12 px)
+text/textPath/side=right                                spec=edge,firefox  # SVG 2 reverses the path (resvg ignores side)
+text/unicode-bidi/bidi-override                         spec=edge,firefox  # resvg ignores bidi-override
+text/writing-mode/tb-and-punctuation                    spec=edge,firefox  # vertical punctuation forms (resvg: horizontal)
+text/direction/rtl                                      spec=edge,firefox  # rtl text anchored at its right end
+filters/fePointLight/primitiveUnits=objectBoundingBox   spec=edge,firefox  # light positions follow primitiveUnits
+filters/feSpotLight/primitiveUnits=objectBoundingBox    spec=edge,firefox  # light positions follow primitiveUnits
+filters/feConvolveMatrix/bias=0.5                       spec=edge,firefox  # bias times alpha (resvg adds it everywhere)
+filters/feFlood/partial-subregion                       spec=edge,firefox  # default subregions (resvg differs)
+filters/feTile/simple-case                              spec=edge,firefox  # resvg offsets by whole pixels
+filters/feTile/with-region                              spec=edge,firefox  # resvg offsets by whole pixels
+filters/feTile/with-subregion-1                         spec=edge,firefox  # resvg offsets by whole pixels
+filters/feTile/with-subregion-2                         spec=edge,firefox  # resvg offsets by whole pixels
+filters/feTile/with-subregion-3                         spec=edge,firefox  # resvg offsets by whole pixels
+
+# One browser follows the spec.
+filters/feConvolveMatrix/divisor=0                      spec=edge          # Filter Effects: a zero divisor means the default (Firefox and resvg differ)
+paint-servers/radialGradient/fr=0.5                     spec=firefox       # SVG 2 and canvas: identical circles paint nothing (Edge and resvg paint a disc)
+filters/filter/in=FillPaint                             spec=firefox       # the fill paint flooding the filter region (Edge, resvg and we use SourceGraphic)
+filters/filter/in=StrokePaint                           spec=firefox       # the stroke paint flooding the filter region (Edge, resvg and we use SourceGraphic)
+
+# None follows the spec.
+filters/filter/in=BackgroundImage                       spec=none          # the backdrop under the filter region (Firefox: transparent; Edge, resvg, we: SourceGraphic)
+
+# Not decided: the references disagree and the spec is unclear, or it's undefined behaviour.
+filters/feConvolveMatrix/bias=-0.5                      # Edge and we agree; Firefox differs
+filters/feSpecularLighting/specularExponent=0           # out of range: Edge clamps (as we do); Firefox and resvg draw nothing
+filters/feTile/complex-transform                        # all three differ from us by 5-9%
+masking/mask/recursive-on-child                         # undefined: Firefox matches us, Edge matches resvg
+text/textPath/complex                                   # undefined
+text/direction/rtl-with-vertical-writing-mode           # undefined

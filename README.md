@@ -78,7 +78,8 @@ zig build test                              # unit tests + approved-baseline reg
   {
     "resvg_suite": "D:/tmp/qwire/resvg-0.50.0/crates/resvg/tests/tests",
     "resvg_exe": "D:/tmp/qwire/resvg.exe",
-    "edge": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+    "edge": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "firefox": "C:/Program Files/Mozilla Firefox/firefox.exe"
   }
   ```
 
@@ -86,9 +87,11 @@ Workflow:
 
 1. `zig build run -- refs` captures references for `tests/svg/own` with headless Edge (light
    and dark) and resvg, into `tests/svg/references/` (not committed; regenerate any time).
-   `refs --resvg` captures Edge renderings of the resvg tests listed in
-   `tests/resvg-edge.txt`: those resvg's harness doesn't run, and those where resvg differs
-   from the spec. Each is compared with ours rendered at the same size.
+   `refs --resvg` captures Edge (Blink) and Firefox (Gecko) renderings of the resvg tests
+   listed in `tests/resvg-references.txt`: those resvg's harness doesn't run, and those where
+   a reference is known or suspected to differ from the spec. Each is compared with ours
+   rendered at the same size. The list says, per test, which references follow the spec
+   (`spec=edge,firefox`, `spec=none`...); only those count in the score.
 2. `zig build run -- run` renders everything, compares with approved baselines and references,
    and writes `zig-out/review/index.html`. Open it in a browser.
 3. On the page, mark each test **Correct**, **Wrong** (with a note) or **Reference wrong**.
@@ -135,10 +138,14 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Theming | `light-dark()`, `color-scheme`, `prefers-color-scheme`, `currentColor` from the host, host custom properties | |
 | Fonts | installed fonts, font files the host brings (`Context.Options.font_files`, found first), family aliases, `text-rendering` (`geometricPrecision` draws plain outlines; `auto` follows `BuildOptions.outline_text`, off by default: hinted like browsers) | |
 
-1,653 of the resvg suite's 1,780 tests are within 1% of pixels of a reference: resvg's own
-(at 300 px), or for the tests in `tests/resvg-edge.txt`, Edge's. By category: shapes
-128/133, painting 300/314, structure 253/267, paint servers 153/163, filters 397/416, text
-325/387, masking 97/100. Six files in the suite aren't in resvg's harness
+The goal is the spec (its latest revision); resvg's suite is a convenient corpus, and its
+references, Edge's and Firefox's are evidence, not targets. 1,654 of the resvg suite's
+1,779 scored tests are within 1% of pixels of a reference that follows the spec: resvg's own
+(at 300 px), or for the tests in `tests/resvg-references.txt`, the browsers named there. By
+category: shapes 128/133, painting 300/314, structure 253/267, paint servers 157/163,
+filters 394/415, text 324/387, masking 98/100. One test (BackgroundImage) has no reference
+that follows the spec. The review page's **references disagree** view lists the tests where
+resvg, Edge and Firefox differ. Six files in the suite aren't in resvg's harness
 (`integration/render.rs`); their PNGs aren't resvg renderings and aren't used. The runner renders the resvg suite with that
 harness's font setup: its own font files (`tests/fonts`, next to the suite) are loaded
 privately and found before installed fonts, the generic families map to them, fallback goes
@@ -146,7 +153,7 @@ through them before the system's, and glyphs are drawn as plain outlines, as res
 them. Nothing needs installing; without those files the runner uses installed fonts of the
 same names and lists the missing ones. Our own suite keeps DirectWrite's usual (hinted)
 text, which is what Edge draws. Some references follow SVG 1.1 or resvg's own
-choices where browsers differ (Edge agrees with us on nearly all of these). Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size
+choices where browsers differ (`tests/resvg-references.txt` records the evidence). Examples: `rgba(0, 127, 0, 50%)` drawing black, a default size
 of 100×100, `medium` font size as 12 px (browsers use 16 px), textPath `side="right"` ignored (we follow
 SVG 2, as Firefox does), `unicode-bidi: bidi-override` ignored, horizontal punctuation forms in vertical text, light source positions not mapped by
 `primitiveUnits="objectBoundingBox"`, feConvolveMatrix `bias` added where the image is

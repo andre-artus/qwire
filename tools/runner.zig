@@ -33,6 +33,7 @@ pub const Config = struct {
     resvg_suite: ?[]const u8 = null,
     resvg_exe: ?[]const u8 = null,
     edge: ?[]const u8 = null,
+    firefox: ?[]const u8 = null,
     filter: ?[]const u8 = null,
     own: bool = true,
     resvg: bool = true,
@@ -44,11 +45,12 @@ pub const Config = struct {
 /// already set from the command line.
 pub fn loadLocalConfig(arena: std.mem.Allocator, io: std.Io, cfg: *Config) void {
     const data = std.Io.Dir.cwd().readFileAlloc(io, "tests/local.json", arena, .limited(1 << 20)) catch return;
-    const Local = struct { resvg_suite: ?[]const u8 = null, resvg_exe: ?[]const u8 = null, edge: ?[]const u8 = null };
+    const Local = struct { resvg_suite: ?[]const u8 = null, resvg_exe: ?[]const u8 = null, edge: ?[]const u8 = null, firefox: ?[]const u8 = null };
     const parsed = std.json.parseFromSliceLeaky(Local, arena, data, .{ .ignore_unknown_fields = true }) catch return;
     if (cfg.resvg_suite == null) cfg.resvg_suite = parsed.resvg_suite;
     if (cfg.resvg_exe == null) cfg.resvg_exe = parsed.resvg_exe;
     if (cfg.edge == null) cfg.edge = parsed.edge;
+    if (cfg.firefox == null) cfg.firefox = parsed.firefox;
 }
 
 const Suite = enum { own, resvg };
@@ -64,11 +66,37 @@ const Test = struct {
     width: ?u32 = null,
     /// Shown on the review page: why the test has no reference, say.
     info: []const u8 = "",
+    /// From tests/resvg-references.txt: the references that follow the spec here
+    /// ("edge,firefox"), "none", or null (not said: every reference counts).
+    spec: ?[]const u8 = null,
 };
 
 const Status = enum { pass, regression, new, wrong, reference_wrong, err };
 
-const RefResult = struct { name: []const u8, src: []const u8, diff: ?[]const u8, ratio: f32, ssim: f32, same_size: bool };
+const RefResult = struct {
+    name: []const u8,
+    src: []const u8,
+    diff: ?[]const u8,
+    ratio: f32,
+    ssim: f32,
+    same_size: bool,
+    /// Whether this reference counts in the score: it follows the spec for this test (see
+    /// tests/resvg-references.txt), or nothing says otherwise.
+    counts: bool = true,
+};
+
+/// Whether a test's references disagree: one is close to ours and another far from it.
+fn disagree(refs: []const RefResult) bool {
+    var lo: f32 = 1;
+    var hi: f32 = 0;
+    var n: usize = 0;
+    for (refs) |r| if (r.same_size) {
+        lo = @min(lo, r.ratio);
+        hi = @max(hi, r.ratio);
+        n += 1;
+    };
+    return n >= 2 and lo < 0.01 and hi > 0.05;
+}
 
 const Result = struct {
     t: Test,
@@ -135,6 +163,7 @@ fn listTests(env: *Env, cfg: Config) ![]Test {
         // The tests resvg's harness runs (integration/render.rs); the PNGs of others aren't
         // resvg's renderings (some are another size), so they aren't compared.
         const harness = try harnessTests(env, suite);
+        const ref_list = try resvgReferenceList(env);
         var walker = try dir.walk(a);
         defer walker.deinit();
         while (try walker.next(env.io)) |e| {
@@ -142,7 +171,9 @@ fn listTests(env: *Env, cfg: Config) ![]Test {
             const stem = e.path[0 .. e.path.len - 4];
             const rel = try normalize(a, stem);
             const in_harness = if (harness) |h| h.contains(rel) else true;
+            const listed = ref_list.get(rel);
             try out.append(a, .{
+                .spec = if (listed) |l| l.spec else null,
                 .id = try std.fmt.allocPrint(a, "resvg/{s}", .{rel}),
                 .file = try std.fmt.allocPrint(a, "{s}/{s}", .{ suite, e.path }),
                 .dark = false,
@@ -167,17 +198,44 @@ fn listTests(env: *Env, cfg: Config) ![]Test {
     return filtered.items;
 }
 
-/// tests/resvg-edge.txt: resvg suite tests also compared with Edge (ids without "resvg/").
-fn resvgEdgeList(env: *Env) !std.StringHashMapUnmanaged(void) {
+fn backslashes(a: std.mem.Allocator, p: []const u8) ![]u8 {
+    const s = try a.dupe(u8, p);
+    for (s) |*c| if (c.* == '/') {
+        c.* = '\\';
+    };
+    return s;
+}
+
+/// A test listed in tests/resvg-references.txt.
+const Listed = struct { spec: ?[]const u8 = null };
+
+/// tests/resvg-references.txt: resvg suite tests also compared with browsers, each with the
+/// references that follow the spec there (`spec=edge,firefox`, `spec=none`), if known.
+fn resvgReferenceList(env: *Env) !std.StringHashMapUnmanaged(Listed) {
     const a = env.arena;
-    var set: std.StringHashMapUnmanaged(void) = .empty;
-    const src = std.Io.Dir.cwd().readFileAlloc(env.io, "tests/resvg-edge.txt", a, .limited(1 << 20)) catch return set;
+    var map: std.StringHashMapUnmanaged(Listed) = .empty;
+    const src = std.Io.Dir.cwd().readFileAlloc(env.io, "tests/resvg-references.txt", a, .limited(1 << 20)) catch return map;
     var lines = std.mem.splitScalar(u8, src, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw[0 .. std.mem.indexOfScalar(u8, raw, '#') orelse raw.len], " \t\r");
-        if (line.len > 0) try set.put(a, line, {});
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const id = it.next() orelse continue;
+        var l: Listed = .{};
+        while (it.next()) |tok| {
+            if (std.mem.startsWith(u8, tok, "spec=")) l.spec = tok["spec=".len..];
+        }
+        try map.put(a, id, l);
     }
-    return set;
+    return map;
+}
+
+/// Whether reference `name` counts for a test with this spec marking.
+fn refCounts(spec: ?[]const u8, name: []const u8) bool {
+    const s = spec orelse return true;
+    const key = if (std.mem.eql(u8, name, "resvg suite")) "resvg" else name;
+    var it = std.mem.splitScalar(u8, s, ',');
+    while (it.next()) |n| if (std.mem.eql(u8, n, key)) return true;
+    return false;
 }
 
 /// The test names in resvg's integration/render.rs (next to the suite), or null if it can't
@@ -324,10 +382,19 @@ pub fn run(env: *Env, cfg: Config) !u8 {
     var under1: usize = 0;
     var under5: usize = 0;
     var other_size: usize = 0;
+    // Only references that follow the spec count (tests/resvg-references.txt); a test where
+    // none does is judged on review.
+    var no_spec_ref: usize = 0;
+    var disagreeing: usize = 0;
     for (results.items) |r| {
         if (r.refs.len == 0) continue;
+        if (disagree(r.refs)) disagreeing += 1;
+        if (r.t.spec) |s| if (std.mem.eql(u8, s, "none")) {
+            no_spec_ref += 1;
+            continue;
+        };
         var best: ?f32 = null;
-        for (r.refs) |ref| if (ref.same_size) {
+        for (r.refs) |ref| if (ref.same_size and ref.counts) {
             best = @min(best orelse 1, ref.ratio);
         };
         const b = best orelse {
@@ -338,7 +405,9 @@ pub fn run(env: *Env, cfg: Config) !u8 {
         if (b < 0.01) under1 += 1;
         if (b < 0.05) under5 += 1;
     }
-    if (with_ref > 0) try env.out.print("against references: {d} of {d} within 1% of pixels, {d} within 5%\n", .{ under1, with_ref, under5 });
+    if (with_ref > 0) try env.out.print("against references that follow the spec: {d} of {d} within 1% of pixels, {d} within 5%\n", .{ under1, with_ref, under5 });
+    if (no_spec_ref > 0) try env.out.print("{d} where no reference follows the spec (judged on review)\n", .{no_spec_ref});
+    if (disagreeing > 0) try env.out.print("{d} where the references disagree (view \"references disagree\")\n", .{disagreeing});
     if (other_size > 0) try env.out.print("{d} with references of another size only (not compared)\n", .{other_size});
     if (cfg.check) {
         for (results.items) |r| if (r.status == .regression or r.status == .err) {
@@ -427,7 +496,7 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
     const Cand = struct { name: []const u8, path: []const u8 };
     var cands: std.ArrayList(Cand) = .empty;
     if (t.suite_png) |p| try cands.append(a, .{ .name = "resvg suite", .path = p });
-    for ([_][]const u8{ "edge", "resvg" }) |name| {
+    for ([_][]const u8{ "edge", "firefox", "resvg" }) |name| {
         // resvg can't render theming; comparing with it would only report noise.
         if (std.mem.eql(u8, name, "resvg") and usesTheming(bytes)) continue;
         try cands.append(a, .{ .name = name, .path = try std.fmt.allocPrint(a, "tests/svg/references/{s}.{s}.png", .{ t.id, name }) });
@@ -437,7 +506,7 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
         defer ref_px.deinit(env.gpa);
         // Like for like: a reference of another size is compared with ours rendered at that
         // size, and Edge (which hints text) with our hinted text.
-        const is_edge = std.mem.eql(u8, cand.name, "edge");
+        const is_edge = std.mem.eql(u8, cand.name, "edge") or std.mem.eql(u8, cand.name, "firefox"); // browsers hint text
         var other: ?draw.Pixmap = null;
         defer if (other) |*o| o.deinit(env.gpa);
         if (ref_px.width != pix.width or ref_px.height != pix.height or (is_edge and t.suite == .resvg)) {
@@ -459,6 +528,7 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
             .ratio = c.ratio(),
             .ssim = c.ssim,
             .same_size = c.same_size,
+            .counts = refCounts(t.spec, cand.name),
         });
     }
     r.refs = refs.items;
@@ -542,16 +612,19 @@ fn writeReviewPage(env: *Env, results: []const Result) !void {
         });
         try w.print(",\"source\":{f}", .{std.json.fmt(try fileUrl(a, env.repo_abs, r.t.file), .{})});
         if (r.t.info.len > 0) try w.print(",\"info\":{f}", .{std.json.fmt(r.t.info, .{})});
+        if (r.t.spec) |s| try w.print(",\"spec\":{f}", .{std.json.fmt(s, .{})});
+        if (disagree(r.refs)) try w.writeAll(",\"disagree\":true");
         if (r.ours) |o| try w.print(",\"ours\":{f}", .{std.json.fmt(try fileUrl(a, env.repo_abs, o), .{})});
         if (r.baseline) |o| try w.print(",\"baseline\":{f},\"baselineRatio\":{d:.5}", .{ std.json.fmt(try fileUrl(a, env.repo_abs, o), .{}), r.baseline_ratio });
         if (r.baseline_diff) |o| try w.print(",\"baselineDiff\":{f}", .{std.json.fmt(try fileUrl(a, env.repo_abs, o), .{})});
         try w.writeAll(",\"refs\":[");
         for (r.refs, 0..) |ref, k| {
             if (k > 0) try w.writeByte(',');
-            try w.print("{{\"name\":{f},\"src\":{f},\"diff\":{f},\"ratio\":{d:.5},\"ssim\":{d:.4},\"sameSize\":{}}}", .{
+            try w.print("{{\"name\":{f},\"src\":{f},\"diff\":{f},\"ratio\":{d:.5},\"ssim\":{d:.4},\"sameSize\":{},\"counts\":{}}}", .{
                 std.json.fmt(ref.name, .{}),                                                  std.json.fmt(try fileUrl(a, env.repo_abs, ref.src), .{}),
                 std.json.fmt(if (ref.diff) |d| try fileUrl(a, env.repo_abs, d) else "", .{}), ref.ratio,
                 ref.ssim,                                                                     ref.same_size,
+                ref.counts,
             });
         }
         try w.writeAll("]},\n");
@@ -633,6 +706,7 @@ const page_body =
     \\    <option value="all">all</option>
     \\    <option value="questionable">questionable</option>
     \\    <option value="unexplained">unexplained</option>
+    \\    <option value="disagree">references disagree</option>
     \\  </select></label>
     \\  <label title="Questionable: the closest reference differs on at least this share of pixels">differ &ge; <input type="number" id="qpct" value="5" min="0" max="100" step="0.5" style="width:4.5em">%</label>
     \\  <label title="Questionable: the best structural similarity to a reference is below this">or SSIM &lt; <input type="number" id="qssim" value="0.98" min="0" max="1" step="0.005" style="width:5em"></label>
@@ -677,14 +751,17 @@ const page_body =
     \\try { saved = JSON.parse(localStorage.getItem(key) || "{}"); } catch (e) {}
     \\if (saved.run !== RUN) saved = { run: RUN, d: saved.d || {} };
     \\function persist() { try { localStorage.setItem(key, JSON.stringify(saved)); } catch (e) {} count(); }
-    \\const bestRef = t => t.refs.length ? Math.min(...t.refs.map(r => r.ratio)) : 1;
-    \\const bestSsim = t => t.refs.length ? Math.max(...t.refs.map(r => r.sameSize ? r.ssim : 0)) : 0;
+    \\// Scores use only references that follow the spec (tests/resvg-references.txt).
+    \\const scored = t => t.refs.filter(r => r.counts !== false);
+    \\const bestRef = t => scored(t).length ? Math.min(...scored(t).map(r => r.ratio)) : 1;
+    \\const bestSsim = t => scored(t).length ? Math.max(...scored(t).map(r => r.sameSize ? r.ssim : 0)) : 0;
     \\const EXPLAINING = ["unsupported", "approximation", "missing_font"];
     \\const explainedBy = t => (t.kinds ? t.kinds.split(",") : []).filter(k => EXPLAINING.includes(k));
     \\function why(t) {
     \\  if (t.status === "err") return "error";
     \\  if (t.status === "regression") return "regression";
-    \\  if (!t.refs.length) return "no reference";
+    \\  if (t.spec === "none") return "no reference follows the spec";
+    \\  if (!scored(t).length) return "no reference";
     \\  const pct = parseFloat(document.getElementById("qpct").value) / 100;
     \\  const minSsim = parseFloat(document.getElementById("qssim").value);
     \\  const r = [];
@@ -708,7 +785,7 @@ const page_body =
     \\  if (t.ours) out.push([t.ours, "ours" + (t.dark ? " (dark)" : "")]);
     \\  if (t.baseline) out.push([t.baseline, "approved baseline"]);
     \\  if (t.baselineDiff) out.push([t.baselineDiff, "vs baseline: " + (t.baselineRatio * 100).toFixed(2) + "%"]);
-    \\  for (const r of t.refs) { out.push([r.src, r.name]); if (r.diff) out.push([r.diff, "vs " + r.name + ": " + (r.ratio * 100).toFixed(2) + "%, SSIM " + r.ssim.toFixed(3) + (r.sameSize ? "" : ", size differs")]); }
+    \\  for (const r of t.refs) { const n = r.name + (r.counts === false ? " (deviates from the spec)" : ""); out.push([r.src, n]); if (r.diff) out.push([r.diff, "vs " + n + ": " + (r.ratio * 100).toFixed(2) + "%, SSIM " + r.ssim.toFixed(3) + (r.sameSize ? "" : ", size differs")]); }
     \\  return out;
     \\}
     \\const viewer = el("div", { className: "viewer fit" });
@@ -746,7 +823,8 @@ const page_body =
     \\  const c = el("section", { className: "card" });
     \\  const h = el("h2", { textContent: t.id });
     \\  h.append(el("span", { className: "tag " + t.status, textContent: t.status }));
-    \\  if (t.refs.length) h.append(el("span", { className: "tag", textContent: "ref diff " + (bestRef(t) * 100).toFixed(2) + "%" }));
+    \\  if (scored(t).length) h.append(el("span", { className: "tag", textContent: "ref diff " + (bestRef(t) * 100).toFixed(2) + "%" }));
+    \\  if (t.disagree) h.append(el("span", { className: "tag why", textContent: "references disagree" }));
     \\  const reason = why(t);
     \\  if (reason) h.append(el("span", { className: "tag why", textContent: reason }));
     \\  const expl = explainedBy(t);
@@ -756,6 +834,7 @@ const page_body =
     \\  for (const [src, cap] of figures(t)) { const f = fig(src, cap); f.querySelector("img").onclick = () => openViewer(t); imgs.append(f); }
     \\  c.append(imgs);
     \\  if (t.info) c.append(el("p", { textContent: t.info }));
+    \\  if (t.spec) c.append(el("p", { textContent: t.spec === "none" ? "No reference follows the spec here: judge it by the spec." : "Follows the spec here: " + t.spec.split(",").join(", ") + " (only these count)." }));
     \\  if (t.err) c.append(el("pre", { textContent: t.err }));
     \\  if (t.diags) c.append(el("pre", { textContent: t.diags.trim() }));
     \\  if (t.note) c.append(el("p", { textContent: "Note: " + t.note }));
@@ -777,7 +856,7 @@ const page_body =
     \\  const max = parseFloat(document.getElementById("maxdiff").value) / 100;
     \\  const und = document.getElementById("undecided").checked;
     \\  const view = document.getElementById("view").value;
-    \\  const inView = t => view === "all" || (why(t) !== "" && (view === "questionable" || explainedBy(t).length === 0));
+    \\  const inView = t => view === "all" || (view === "disagree" ? !!t.disagree : why(t) !== "" && (view === "questionable" || explainedBy(t).length === 0));
     \\  const list = TESTS.filter(t => sts.has(t.status) && t.id.startsWith(suite) && t.id.toLowerCase().includes(q) && (max >= 1 || bestRef(t) <= max) && (!und || !saved.d[t.id]) && inView(t));
     \\  // "all" lists the closest first (for bulk approval); questionable views the worst first.
     \\  return view === "all" ? list.sort((a, b) => bestRef(a) - bestRef(b) || a.id.localeCompare(b.id))
@@ -880,17 +959,34 @@ pub fn approve(env: *Env, path: []const u8) !u8 {
 pub fn captureReferences(env: *Env, cfg: Config) !u8 {
     const a = env.arena;
     // The resvg suite brings its own references; Edge is captured only for the tests listed
-    // in tests/resvg-edge.txt (see there).
+    // in tests/resvg-references.txt (see there).
     const all = try listTests(env, cfg);
-    const edge_list = try resvgEdgeList(env);
+    const ref_list = try resvgReferenceList(env);
     var picked: std.ArrayList(Test) = .empty;
     for (all) |t| {
-        if (t.suite == .resvg and !edge_list.contains(t.id["resvg/".len..])) continue;
+        if (t.suite == .resvg and !ref_list.contains(t.id["resvg/".len..])) continue;
         try picked.append(a, t);
     }
     const tests = picked.items;
     const edge = cfg.edge orelse "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
     const have_edge = exists(env.io, edge);
+    // Firefox (Gecko) as a second, independent engine for the listed resvg tests.
+    const firefox = cfg.firefox orelse "C:\\Program Files\\Mozilla Firefox\\firefox.exe";
+    const have_firefox = exists(env.io, firefox);
+    if (!have_firefox) try env.out.print("Firefox not found at {s} (set \"firefox\" in tests/local.json)\n", .{firefox});
+    // (Firefox wants backslashes in its -profile and -screenshot paths.)
+    const ff_profile = try backslashes(a, try std.fmt.allocPrint(a, "{s}/zig-out/firefox-profile", .{env.repo_abs}));
+    if (have_firefox) {
+        // A throwaway profile; headless screenshots need software rendering here.
+        try std.Io.Dir.cwd().createDirPath(env.io, "zig-out/firefox-profile");
+        try writeFile(env, "zig-out/firefox-profile/user.js",
+            \\user_pref("gfx.webrender.software", true);
+            \\user_pref("gfx.webrender.compositor", false);
+            \\user_pref("layers.acceleration.disabled", true);
+            \\user_pref("browser.shell.checkDefaultBrowser", false);
+            \\
+        );
+    }
     const have_resvg = if (cfg.resvg_exe) |r| exists(env.io, r) else false;
     if (!have_edge) try env.out.print("Edge not found at {s} (set \"edge\" in tests/local.json)\n", .{edge});
     if (!have_resvg) try env.out.print("resvg not configured (set \"resvg_exe\" in tests/local.json)\n", .{});
@@ -906,10 +1002,10 @@ pub fn captureReferences(env: *Env, cfg: Config) !u8 {
         const w: u32 = @intFromFloat(@max(1, @ceil(size[0])));
         const h: u32 = @intFromFloat(@max(1, @ceil(size[1])));
         const abs_file = if (std.fs.path.isAbsolute(t.file)) t.file else try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, t.file });
-        if (have_edge and t.suite == .resvg) {
+        if (t.suite == .resvg) {
             // Headless Edge lays pages out at least ~500 px wide: the SVG goes in an iframe at
             // its own size, zoomed by a whole factor to at least that (the runner renders
-            // ours at the same size to compare).
+            // ours at the same size to compare). Firefox gets the same page.
             const k: u32 = @max(1, (500 + w - 1) / w);
             const wrap_rel = try std.fmt.allocPrint(a, "zig-out/edge-wrap/{s}.html", .{t.id});
             try std.Io.Dir.cwd().createDirPath(env.io, parentDir(wrap_rel));
@@ -918,6 +1014,26 @@ pub fn captureReferences(env: *Env, cfg: Config) !u8 {
                 \\iframe{{border:0;display:block;width:{d}px;height:{d}px;zoom:{d}}}</style><iframe src="{s}"></iframe>
             , .{ w, h, k, try fileUrl(a, env.repo_abs, abs_file) });
             try writeFile(env, wrap_rel, html);
+            const wrap_url = try fileUrl(a, env.repo_abs, try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, wrap_rel }));
+            if (have_firefox) {
+                const ff_rel = try std.fmt.allocPrint(a, "tests/svg/references/{s}.firefox.png", .{t.id});
+                try std.Io.Dir.cwd().createDirPath(env.io, parentDir(ff_rel));
+                const ff_abs = try backslashes(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, ff_rel }));
+                std.Io.Dir.cwd().deleteFile(env.io, ff_rel) catch {};
+                _ = runTool(env, &.{
+                    firefox,                                                        "-headless",
+                    "-no-remote",                                                   "-profile",
+                    ff_profile,                                                     "-window-size",
+                    try std.fmt.allocPrint(a, "{d},{d}", .{ w * k, h * k }), "-screenshot",
+                    ff_abs,                                                         wrap_url,
+                });
+                // Firefox exits 0 even when it took no screenshot.
+                if (exists(env.io, ff_rel)) made += 1 else {
+                    failed += 1;
+                    try env.out.print("  no Firefox screenshot for {s}\n", .{t.id});
+                }
+            }
+            if (!have_edge) continue;
             const out_rel = try std.fmt.allocPrint(a, "tests/svg/references/{s}.edge.png", .{t.id});
             try std.Io.Dir.cwd().createDirPath(env.io, parentDir(out_rel));
             const ok = runTool(env, &.{

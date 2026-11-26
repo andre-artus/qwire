@@ -36,7 +36,8 @@ const usage =
     \\      approved baselines (exit 1 on regression)
     \\  qwire approve <decisions.json> [--out DIR]   apply decisions saved from the review page
     \\  qwire refs [--filter TEXT] [--resvg]    capture references: Edge and resvg for tests/svg/own,
-    \\                                          Edge for the resvg tests in tests/resvg-edge.txt
+    \\                                          Edge and Firefox for the resvg tests listed in
+    \\                                          tests/resvg-references.txt
     \\  qwire fonts [FAMILY...]                 which weights and styles each family resolves to
     \\                                          (default: resvg's test fonts)
     \\
