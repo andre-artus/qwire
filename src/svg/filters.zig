@@ -135,6 +135,18 @@ const Ctx = struct {
     }
 
     /// The subregion of a primitive (Filter Effects §9.3).
+    /// A primitive's x or y as given (primitiveUnits applied), or null.
+    fn coordAttr(c: *Ctx, el: u32, s: *const Style, name: []const u8, axis: Builder.Axis) ?f32 {
+        const v = c.b.doc.attr(el, name) orelse return null;
+        const l = attrs.parseLength(v) orelse return null;
+        if (c.obb_primitives) {
+            const frac = if (l.unit == .percent) l.value / 100 else l.value;
+            const bb = c.bbox orelse return null;
+            return if (axis == .x) bb.x + frac * bb.w else bb.y + frac * bb.h;
+        }
+        return c.b.length(l, axis, s);
+    }
+
     fn subregion(c: *Ctx, el: u32, s: *const Style) Rect {
         var r = c.defaultRegion(el);
         const fields = [_]struct { name: []const u8, axis: Builder.Axis }{
@@ -656,9 +668,10 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
             const kind = attrs.trim(b.doc.attr(el, "type") orelse "turbulence");
             try c.add(el, region, lin, .{
                 .turbulence = .{
-                    // Base frequency is per user unit; with objectBoundingBox primitive units, per bbox.
-                    .fx = if (c.obb_primitives) f[0] / @max(1e-6, (c.bbox orelse Rect{ .x = 0, .y = 0, .w = 1, .h = 1 }).w) else f[0],
-                    .fy = if (c.obb_primitives) f[1] / @max(1e-6, (c.bbox orelse Rect{ .x = 0, .y = 0, .w = 1, .h = 1 }).h) else f[1],
+                    // Base frequency is per user unit, whatever primitiveUnits says (it's not a
+                    // coordinate or a length; browsers and resvg agree).
+                    .fx = f[0],
+                    .fy = f[1],
                     .octaves = @intFromFloat(std.math.clamp(@trunc(c.num(el, "numOctaves", 1)), 0, 16)),
                     // The spec's reference code converts the seed to an integer by truncation.
                     .seed = @intFromFloat(@trunc(std.math.clamp(c.num(el, "seed", 0), -1e9, 1e9))),
@@ -781,9 +794,12 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
             const href = attrs.trim(b.doc.attr(el, "href") orelse "");
             if (href.len > 1 and href[0] == '#') {
                 if (b.doc.byId(href[1..])) |target| {
-                    // Drawn at the subregion's origin (resvg and browsers).
+                    // Moved by the subregion's x and y as given (before clipping to the
+                    // filter region), as browsers do; without them, to the region's corner.
                     const ps: Style = if (b.doc.parent(target)) |p| (try b.styler.originalStyle(p)).* else b.styler.initial();
-                    try b.renderElement(target, &ps, draw.Matrix.translate(region.x, region.y));
+                    const ox = c.coordAttr(el, s, "x", .x) orelse region.x;
+                    const oy = c.coordAttr(el, s, "y", .y) orelse region.y;
+                    try b.renderElement(target, &ps, draw.Matrix.translate(ox, oy));
                 } else diag.reportFallback(b.diags, .reference, b.loc(el), "<feImage> refers to '{s}', which doesn't exist", .{href}, "transparent instead", .{});
             } else if (try b.loadImage(el, href)) |loaded_in| {
                 var loaded = loaded_in;

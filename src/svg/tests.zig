@@ -620,6 +620,22 @@ test "filters: arithmetic coefficients by input; transfer functions on transpare
     try testing.expect(c[0] > 240 and c[3] > 100 and c[3] < 156);
 }
 
+test "filters: a displacement map is read un-premultiplied" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Half-transparent red: R reads as 1, so the content moves 5 left (scale 10).
+    var p = try f.render(head ++
+        \\<filter id='d' x='-1' y='0' width='3' height='1' color-interpolation-filters='sRGB'>
+        \\<feFlood flood-color='red' flood-opacity='0.5' result='m'/>
+        \\<feDisplacementMap in='SourceGraphic' in2='m' scale='10' xChannelSelector='R' yChannelSelector='A'/></filter>
+        \\<rect x='10' width='10' height='20' fill='lime' filter='url(#d)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 7, 10));
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 17, 10));
+}
+
 test "filters: FillPaint floods the region; BackgroundImage is the backdrop" {
     var f = try Fixture.init();
     defer f.deinit();

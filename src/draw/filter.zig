@@ -432,7 +432,11 @@ pub const Graph = struct {
                 .displacement => |o| blk: {
                     const e = try self.effect(&d2d.CLSID.DisplacementMap);
                     e.setInput(0, try ctx.get(o.in));
-                    e.setInput(1, try ctx.get(o.in2));
+                    // The map is read un-premultiplied (Filter Effects §15.13): a
+                    // half-transparent red displaces as opaque red does.
+                    const u = try self.effect(&d2d.CLSID.UnPremultiply);
+                    u.setInput(0, try ctx.get(o.in2));
+                    e.setInput(1, try self.out(u));
                     try e.set(0, o.scale * (self.scaleX() + self.scaleY()) / 2);
                     try e.set(1, o.x_channel);
                     try e.set(2, o.y_channel);

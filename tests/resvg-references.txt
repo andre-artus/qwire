@@ -79,3 +79,26 @@ filters/feTile/complex-transform                        # all three differ from 
 masking/mask/recursive-on-child                         # undefined: Firefox matches us, Edge matches resvg
 text/textPath/complex                                   # undefined
 text/direction/rtl-with-vertical-writing-mode           # undefined
+
+# Filter tests checked against the browsers. Both agree with us; resvg differs.
+filters/filter-functions/two-urls                        spec=edge,firefox
+filters/filter/in-to-invalid-2                           spec=edge,firefox
+filters/filter/multiple-primitives-3                     spec=edge,firefox
+filters/filter/region-with-stroke                        spec=edge,firefox
+filters/filter/on-a-thin-rect                            spec=edge,firefox
+# Fixed here; all three references agree.
+filters/feDisplacementMap/semi-transparent-map           spec=resvg,edge,firefox  # the map is read un-premultiplied
+filters/feTurbulence/primitiveUnits=objectBoundingBox    spec=resvg,edge,firefox  # baseFrequency stays per user unit
+filters/feImage/with-x-y-and-protruding-subregion-2     # Edge and resvg agree with us; Firefox differs
+# Firefox agrees with us, Edge differs.
+filters/feTurbulence/stitchTiles=stitch                  # Edge and resvg differ
+filters/filter/on-the-root-svg                           # a filter on the root <svg> (Edge and resvg differ)
+filters/filter/with-region                               # Edge off by its blur approximation
+filters/filter/with-region-and-filterUnits=userSpaceOnUse  # Edge off by its blur approximation
+filters/filter/transform-on-shape-with-filter-region     # Edge off by its blur approximation
+filters/filter/everything-via-xlink-href                 # href on <filter>: SVG 1.1 (Firefox, resvg, us); not in Filter Effects 1 (Edge ignores it)
+filters/filter/some-attributes-via-xlink-href            # href on <filter>: as above
+# Open: no reference agrees with us, or they disagree among themselves.
+filters/feConvolveMatrix/kernelMatrix-with-zero-sum-and-no-divisor  # Firefox 2%, resvg 5%, Edge 25% from us
+filters/feSpotLight/complex-transform                    # 1-3% from all three
+filters/feImage/self-recursive                           # Edge agrees with us; Firefox and resvg differ
