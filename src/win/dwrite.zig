@@ -113,6 +113,61 @@ pub const Factory2 = extern struct {
     }
 };
 
+/// IDWriteFactory4 (Windows 10 1607): colour glyphs of every kind.
+pub const Factory4 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [37]Pad, // 3 .. 39
+        TranslateColorGlyphRun: *const fn (Self, d2d.Point2F, *const d2d.GlyphRun, ?*const anyopaque, u32, u32, ?*const d2d.Matrix3x2F, u32, *?*ColorGlyphRunEnumerator1) callconv(.winapi) HRESULT, // 40
+    },
+    pub const iid = GUID.parse("4b0b5bd3-0797-4549-8ac5-fe915cc53856");
+};
+
+/// DWRITE_GLYPH_IMAGE_FORMATS.
+pub const GLYPH_IMAGE_TRUETYPE: u32 = 1;
+pub const GLYPH_IMAGE_CFF: u32 = 2;
+pub const GLYPH_IMAGE_COLR: u32 = 4;
+pub const GLYPH_IMAGE_SVG: u32 = 8;
+pub const GLYPH_IMAGE_PNG: u32 = 16;
+pub const GLYPH_IMAGE_JPEG: u32 = 32;
+pub const GLYPH_IMAGE_TIFF: u32 = 64;
+pub const GLYPH_IMAGE_PREMULTIPLIED_B8G8R8A8: u32 = 128;
+pub const E_NOCOLOR: HRESULT = base.hresult(0x8898500C);
+
+/// DWRITE_COLOR_GLYPH_RUN1: one layer of a colour glyph run.
+pub const ColorGlyphRun1 = extern struct {
+    glyph_run: d2d.GlyphRun,
+    description: ?*anyopaque,
+    baseline_x: f32,
+    baseline_y: f32,
+    run_color: extern struct { r: f32, g: f32, b: f32, a: f32 },
+    /// 0xFFFF: the text's own brush.
+    palette_index: u16,
+    // DWRITE_COLOR_GLYPH_RUN1 extends DWRITE_COLOR_GLYPH_RUN (88 bytes with its padding).
+    _pad: [6]u8 = undefined,
+    format: u32,
+    measuring_mode: u32,
+};
+
+pub const ColorGlyphRunEnumerator1 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        MoveNext: *const fn (Self, *BOOL) callconv(.winapi) HRESULT, // 3
+        _p4: Pad, // 4 GetCurrentRun (DWRITE_COLOR_GLYPH_RUN)
+        GetCurrentRun1: *const fn (Self, *?*const ColorGlyphRun1) callconv(.winapi) HRESULT, // 5
+    },
+};
+
+/// IDWriteFontFace2 (for IsColorFont).
+pub const FontFace2 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [27]Pad, // 3 .. 29
+        IsColorFont: *const fn (Self) callconv(.winapi) BOOL, // 30
+    },
+    pub const iid = GUID.parse("d8b768ff-64bc-4e66-982b-ec8e87f693f7");
+};
+
 /// IDWriteFontFile and IDWriteFontSet: only passed along here.
 pub const FontFile = extern struct { vtbl: *const IUnknownVtbl };
 pub const FontSet = extern struct { vtbl: *const IUnknownVtbl };

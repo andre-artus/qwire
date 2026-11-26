@@ -469,6 +469,24 @@ test "vertical text: a column centred on x, CJK upright, Latin sideways" {
     try testing.expect(!f.diags.has(.unsupported));
 }
 
+test "colour fonts draw in colour" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Segoe UI Emoji (COLR): a grinning face is mostly yellow, though the fill is black.
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>
+        \\<text x='5' y='48' font-family='Segoe UI Emoji' font-size='48' fill='black'>&#x1F600;</text>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    var yellow: usize = 0;
+    for (0..p.height) |y| for (0..p.width) |x| {
+        const c = px(p, x, y);
+        if (c[3] > 200 and c[0] > 180 and c[1] > 140 and c[2] < 100) yellow += 1;
+    };
+    try testing.expect(yellow > 200);
+}
+
 test "a textPath without a path draws nothing and doesn't split the text" {
     var f = try Fixture.init();
     defer f.deinit();

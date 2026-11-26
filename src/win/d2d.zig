@@ -327,6 +327,17 @@ pub const CommandList = extern struct {
     }
 };
 
+/// ID2D1DeviceContext4 (Windows 10 1703): colour bitmap and SVG glyphs.
+pub const DeviceContext4 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [108]Pad, // 3 .. 110 (ID2D1RenderTarget .. ID2D1DeviceContext4::DrawTextLayout)
+        DrawColorBitmapGlyphRun: *const fn (Self, u32, Point2F, *const GlyphRun, u32, u32) callconv(.winapi) void, // 111
+        DrawSvgGlyphRun: *const fn (Self, Point2F, *const GlyphRun, ?*Brush, ?*anyopaque, u32, u32) callconv(.winapi) void, // 112
+    },
+    pub const iid = GUID.parse("8c427831-3d90-4476-b647-c4fae349e4db");
+};
+
 /// DWRITE_GLYPH_RUN (declared here to keep d2d free of the dwrite bindings).
 pub const GlyphRun = extern struct {
     font_face: *anyopaque,

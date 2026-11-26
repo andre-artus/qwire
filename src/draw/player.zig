@@ -106,6 +106,8 @@ const State = struct {
     level: usize = 0,
     /// Text rendering params: the context's own, and outline ones (Glyphs.outline).
     text_params: [2]?*anyopaque = .{ null, null },
+    /// For colour fonts (null where Windows lacks IDWriteFactory4).
+    dwrite4: ?*win.dwrite.Factory4 = null,
 
     fn path(s: *State, i: u32) Error!*d2d.Geometry {
         if (s.d.cache.paths[i]) |x| return x;
@@ -266,6 +268,50 @@ const State = struct {
         }, .{ .opacity = opacity, .transform = toD2D(bt) });
     }
 
+    /// Draws a run in a colour font as its layers (COLR outlines in their colours, bitmap
+    /// and SVG glyphs; outline layers with the text's brush). False if it has no colour
+    /// glyphs (or Windows can't tell), to be drawn as usual.
+    fn drawColorGlyphs(s: *State, origin: d2d.Point2F, run: *const d2d.GlyphRun, text_brush: *d2d.Brush, opacity: f32, world: g.Matrix) Error!bool {
+        const f4 = s.dwrite4 orelse return false;
+        const face2 = win.base.query(win.dwrite.FontFace2, run.font_face) orelse return false;
+        const is_color = face2.vtbl.IsColorFont(face2) != 0;
+        win.release(face2);
+        if (!is_color) return false;
+        const formats = win.dwrite.GLYPH_IMAGE_TRUETYPE | win.dwrite.GLYPH_IMAGE_CFF | win.dwrite.GLYPH_IMAGE_COLR |
+            win.dwrite.GLYPH_IMAGE_SVG | win.dwrite.GLYPH_IMAGE_PNG | win.dwrite.GLYPH_IMAGE_JPEG |
+            win.dwrite.GLYPH_IMAGE_TIFF | win.dwrite.GLYPH_IMAGE_PREMULTIPLIED_B8G8R8A8;
+        const wm = toD2D(world);
+        var it: ?*win.dwrite.ColorGlyphRunEnumerator1 = null;
+        const hr = f4.vtbl.TranslateColorGlyphRun(f4, origin, run, null, formats, 0, &wm, 0, &it);
+        if (hr == win.dwrite.E_NOCOLOR or !win.base.succeeded(hr) or it == null) return false;
+        defer win.release(it.?);
+        const dc4 = win.base.query(d2d.DeviceContext4, s.dc);
+        defer if (dc4) |x| win.release(x);
+        while (true) {
+            var more: win.base.BOOL = 0;
+            if (!win.base.succeeded(it.?.vtbl.MoveNext(it.?, &more)) or more == 0) break;
+            var cur: ?*const win.dwrite.ColorGlyphRun1 = null;
+            if (!win.base.succeeded(it.?.vtbl.GetCurrentRun1(it.?, &cur)) or cur == null) break;
+            const layer = cur.?;
+            const at: d2d.Point2F = .{ .x = layer.baseline_x, .y = layer.baseline_y };
+            // The format is a set of flags (a COLR layer is TrueType outlines plus COLR).
+            const fmt = layer.format;
+            if (fmt == 0) continue; // no image (DirectWrite reports such a run first)
+            const bitmaps = win.dwrite.GLYPH_IMAGE_PNG | win.dwrite.GLYPH_IMAGE_JPEG | win.dwrite.GLYPH_IMAGE_TIFF | win.dwrite.GLYPH_IMAGE_PREMULTIPLIED_B8G8R8A8;
+            if (fmt & win.dwrite.GLYPH_IMAGE_SVG != 0) {
+                if (dc4) |x| x.vtbl.DrawSvgGlyphRun(x, at, &layer.glyph_run, text_brush, null, 0, 0);
+            } else if (fmt & bitmaps != 0) {
+                if (dc4) |x| x.vtbl.DrawColorBitmapGlyphRun(x, fmt & bitmaps, at, &layer.glyph_run, 0, 0);
+            } else if (fmt & win.dwrite.GLYPH_IMAGE_COLR != 0 and layer.palette_index != 0xFFFF) {
+                const c = layer.run_color;
+                const lb = try s.dc.createSolidBrush(.{ .r = c.r, .g = c.g, .b = c.b, .a = c.a }, opacity);
+                defer win.release(lb);
+                s.dc.drawGlyphRun(at, &layer.glyph_run, lb);
+            } else s.dc.drawGlyphRun(at, &layer.glyph_run, text_brush);
+        }
+        return true;
+    }
+
     fn setTransform(s: *State, m: g.Matrix) void {
         s.dc.setTransform(toD2D(m.then(s.base)));
     }
@@ -397,7 +443,13 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
 
     var aux: Aux = .{};
     defer aux.deinit();
-    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .text_params = .{ saved_params, outline } };
+    const dwrite4 = blk: {
+        const f = win.dwrite.Factory2.create() catch break :blk null;
+        defer win.release(f);
+        break :blk win.base.query(win.dwrite.Factory4, f);
+    };
+    defer if (dwrite4) |f| win.release(f);
+    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .text_params = .{ saved_params, outline }, .dwrite4 = dwrite4 };
     try playRange(&s, 0, d.commands.items.len, &aux, 0);
 }
 
@@ -766,7 +818,8 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             const world = gl.transform.then(s.base);
             const b = try s.brushFor(gl.paint, gl.opacity, .identity, .{ .bounds = dc.glyphRunWorldBounds(pt(run.origin), &glyph_run) catch .infinite, .world = world });
             defer win.release(b);
-            dc.drawGlyphRun(pt(run.origin), &glyph_run, b);
+            if (!try s.drawColorGlyphs(pt(run.origin), &glyph_run, b, gl.opacity, world))
+                dc.drawGlyphRun(pt(run.origin), &glyph_run, b);
         },
         .image => |im| {
             const img = d.images.items[im.image];
