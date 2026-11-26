@@ -167,3 +167,20 @@ text/textPath/with-filter                                # resvg 1.5%, Edge 6.9%
 text/textPath/writing-mode=tb                            # resvg 1.8%, Edge 3.3%, Firefox 2.5%
 text/writing-mode/japanese-with-tb                       # resvg 2.3%, Edge 5.9%, Firefox 4.6%
 text/writing-mode/tb-with-rotate-and-underline           # resvg 1.4%, Edge 3.7%, Firefox 2.7%
+
+# Structure tests checked against the browsers. Fixed here, all three references agreeing:
+structure/svg/background-color                           spec=resvg,edge,firefox  # background-color on the root paints its canvas
+structure/svg/background-color-with-viewbox              spec=resvg,edge,firefox
+structure/svg/root-transform-with-viewbox                spec=resvg,edge,firefox  # the root's transform-origin defaults to its centre
+structure/svg/root-transform-origin-with-viewbox         spec=resvg,edge  # percentages of its viewport (Firefox differs)
+structure/transform-origin/on-gradient-object-bounding-box  spec=resvg,edge,firefox  # in the gradient's own space
+structure/transform-origin/on-gradient-user-space-on-use spec=resvg,edge,firefox
+structure/systemLanguage/on-tspan                        spec=resvg,edge,firefox  # conditional attributes on tspans
+structure/use/indirect-recursive-2                       spec=resvg,edge,firefox  # a use containing its target draws nothing
+structure/use/indirect-recursive-3                       spec=resvg,edge,firefox
+structure/use/nested-recursive-2                         spec=resvg,edge,firefox
+# resvg differs:
+structure/symbol/with-transform                          spec=edge,firefox
+# Within 1% of a browser:
+structure/image/external-svg-with-transform              # resvg 1.1%, Edge 0%, Firefox 0.1%
+structure/transform-origin/on-text-path                  # resvg 1.2%, Edge 1.1%, Firefox 0.6%

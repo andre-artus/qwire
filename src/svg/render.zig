@@ -242,8 +242,34 @@ pub const Builder = struct {
                 b.viewport = .{ vb.w, vb.h };
             } else diag.report(b.diags, .invalid_value, b.loc(root), "invalid viewBox=\"{s}\"; ignored", .{v});
         }
-        // SVG 2: the root's transform applies in the parent's space, outside the viewBox.
-        m = outer.pre(b.transformAttr(root, &s).pre(m));
+        // background-color on the root paints its canvas (CSS: the root element's
+        // background), under everything, outside its transform.
+        if (s.background) |bg| {
+            const c = s.resolve(bg);
+            if (c.a > 0) {
+                const g = b.gpa;
+                b.pb.reset();
+                try b.pb.moveTo(g, .{ .x = 0, .y = 0 });
+                try b.pb.lineTo(g, .{ .x = size[0], .y = 0 });
+                try b.pb.lineTo(g, .{ .x = size[0], .y = size[1] });
+                try b.pb.lineTo(g, .{ .x = 0, .y = size[1] });
+                try b.pb.close(g);
+                const pi = try b.d.addPath(try b.pb.finish(b.alloc(), .nonzero));
+                try b.d.add(.{ .fill = .{ .path = pi, .paint = .{ .solid = .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } }, .transform = outer } });
+            }
+        }
+        // SVG 2: the root's transform applies in the parent's space, outside the viewBox. The
+        // outermost <svg> has a CSS box: transform-origin defaults to its centre, and
+        // percentages are of its size (not the viewBox's).
+        var rt = b.rawTransform(root, &s);
+        if (!rt.isIdentity()) {
+            const half = css.values.Length{ .value = 50, .unit = .percent };
+            const o = s.transform_origin orelse .{ half, half };
+            const ox = if (o[0].unit == .percent) o[0].value / 100 * size[0] else b.length(o[0], .x, &s);
+            const oy = if (o[1].unit == .percent) o[1].value / 100 * size[1] else b.length(o[1], .y, &s);
+            rt = Matrix.translate(ox, oy).pre(rt).pre(Matrix.translate(-ox, -oy));
+        }
+        m = outer.pre(rt.pre(m));
         const grouped = try b.pushGroup(root, &s, m);
         try b.renderChildren(root, &s, m);
         if (grouped) try b.d.add(.pop);
@@ -451,7 +477,7 @@ pub const Builder = struct {
     }
 
     /// systemLanguage / requiredExtensions (SVG 2 §5.8.4). requiredFeatures is ignored (always true in SVG 2).
-    fn passesConditions(b: *Builder, el: u32) bool {
+    pub fn passesConditions(b: *Builder, el: u32) bool {
         if (b.doc.attr(el, "requiredExtensions")) |v| if (attrs.trim(v).len > 0) return false;
         if (b.doc.attr(el, "systemLanguage")) |v| {
             var it = std.mem.tokenizeAny(u8, v, ", \t\n\r");
@@ -534,6 +560,32 @@ pub const Builder = struct {
         _ = b.active.remove(el);
     }
 
+    /// Whether `target` (what <use> `use_el` instances), or anything it instances in turn
+    /// through other <use> elements, contains `use_el`.
+    fn useLoops(b: *Builder, use_el: u32, target: u32) Error!bool {
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var todo: std.ArrayList(u32) = .empty;
+        try todo.append(b.scratch, target);
+        var steps: usize = 0;
+        while (todo.pop()) |n| {
+            steps += 1;
+            if (steps > 10000) return false;
+            if ((try seen.getOrPut(b.scratch, n)).found_existing) continue;
+            // n contains use_el: an ancestor of it, or itself.
+            var a: ?u32 = use_el;
+            while (a) |x| : (a = b.doc.parent(x)) if (x == n) return true;
+            // Uses inside n lead on.
+            var stack: std.ArrayList(u32) = .empty;
+            try stack.append(b.scratch, n);
+            while (stack.pop()) |d| {
+                if (b.doc.tag(d) == .use) if (b.doc.href(d)) |h| try todo.append(b.scratch, h);
+                var it = b.doc.children(d);
+                while (it.next()) |ch| try stack.append(b.scratch, ch);
+            }
+        }
+        return false;
+    }
+
     fn renderUse(b: *Builder, el: u32, s: *const Style, m: Matrix) Error!void {
         const target = b.doc.href(el) orelse {
             const v = b.doc.attr(el, "href") orelse "";
@@ -544,6 +596,12 @@ pub const Builder = struct {
         if (b.use_instances > b.doc.limits.max_use_instances) {
             if (b.use_instances == b.doc.limits.max_use_instances + 1)
                 diag.report(b.diags, .limit, b.loc(el), "more than {d} <use> instances; the rest are skipped", .{b.doc.limits.max_use_instances});
+            return;
+        }
+        // A <use> whose target is itself, contains it or leads back to it through other
+        // uses is in error and draws nothing (SVG 2 §5.6.1, as browsers do).
+        if (try b.useLoops(el, target)) {
+            diag.reportFallback(b.diags, .reference, b.loc(el), "<use> refers to an element that contains it (a cycle)", .{}, "not rendered", .{});
             return;
         }
         // A cycle reaches this same <use> again (directly or through its target's subtree).
@@ -1143,6 +1201,15 @@ pub const Builder = struct {
                 gt = .identity;
             }
         }
+        // transform-origin (CSS Transforms: it applies to gradientTransform too), in the
+        // gradient's own coordinates as browsers read it: for objectBoundingBox, numbers are
+        // fractions of the box and percentages of it.
+        const gst = try b.styler.originalStyle(el);
+        if (gst.transform_origin) |o| if (!gt.isIdentity()) {
+            const ox = if (!obb) b.length(o[0], .x, gst) else if (o[0].unit == .percent) o[0].value / 100 else o[0].value;
+            const oy = if (!obb) b.length(o[1], .y, gst) else if (o[1].unit == .percent) o[1].value / 100 else o[1].value;
+            gt = Matrix.translate(ox, oy).pre(gt).pre(Matrix.translate(-ox, -oy));
+        };
         const spread: draw.Spread = if (b.chainAttr(el, "spreadMethod")) |sm| (if (std.mem.eql(u8, attrs.trim(sm.value), "reflect")) .reflect else if (std.mem.eql(u8, attrs.trim(sm.value), "repeat")) .repeat else .pad) else .pad;
         const st = try b.styler.originalStyle(el);
         const coord = struct {

@@ -133,6 +133,20 @@ test "use, symbol, inheritance into the instance" {
     try testing.expect(f.diags.has(.reference));
 }
 
+test "root background-color paints the canvas; a use containing its target draws nothing" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(
+        \\<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' style='background-color: blue'>
+        \\<g id='g'><use href='#g' x='5'/><rect width='5' height='5' fill='red'/></g>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 15, 15)); // the background
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 2, 2)); // the group's own rect
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 7, 2)); // no copy from the cyclic use
+}
+
 test "use cycles are broken" {
     var f = try Fixture.init();
     defer f.deinit();

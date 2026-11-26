@@ -178,6 +178,8 @@ pub const Style = struct {
     text_decoration: DecorationLines = .{},
     /// mix-blend-mode.
     blend_mode: draw.filter.BlendMode = .normal,
+    /// background-color (used on the outermost <svg>: its canvas).
+    background: ?css.Color = null,
     /// `isolation: isolate`: the element is a group its children's blending stays inside.
     isolate: bool = false,
     opacity: f32 = 1,
@@ -208,7 +210,7 @@ pub const Style = struct {
     fn inheritFrom(parent: *const Style) Style {
         var s = parent.*;
         const initial: Style = .{};
-        inline for (.{ "text_decoration", "blend_mode", "isolate", "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
+        inline for (.{ "text_decoration", "background", "blend_mode", "isolate", "opacity", "display", "overflow", "clip_path", "mask", "mask_alpha", "filter", "flood_color", "flood_opacity", "lighting_color", "stop_color", "stop_opacity", "baseline_shift", "alignment_baseline", "non_scaling_stroke", "transform", "transform_origin" }) |f| {
             @field(s, f) = @field(initial, f);
         }
         return s;
@@ -558,6 +560,7 @@ pub const Styler = struct {
             },
             .transform => s.transform = if (ident != null and std.mem.eql(u8, ident.?, "none")) null else cssTransform(t) orelse return false,
             .font_variation_settings => s.font_variations = (try fontVariations(self.arena, t)) orelse return false,
+            .background_color => s.background = if (ident != null and std.ascii.eqlIgnoreCase(ident.?, "transparent")) null else css.values.parseColor(t, s.scheme) orelse return false,
             .mix_blend_mode => s.blend_mode = blendMode(ident orelse return false) orelse return false,
             .isolation => {
                 const v = ident orelse return false;
@@ -717,6 +720,7 @@ fn styleField(comptime p: Property) []const u8 {
         .font_variant => "small_caps",
         .text_rendering => "text_rendering",
         .mix_blend_mode => "blend_mode",
+        .background_color => "background",
         .isolation => "isolate",
         .color_interpolation_filters => "linear_filters",
         .color_interpolation => "linear_interpolation",
@@ -736,7 +740,7 @@ const ignorable = std.StaticStringMap(void).initComptime(.{
     .{ "speak", {} },                  .{ "enable-background", {} },       .{ "content", {} },               .{ "outline", {} },
     .{ "-webkit-font-smoothing", {} }, .{ "-moz-osx-font-smoothing", {} }, .{ "font-feature-settings", {} }, .{ "font-variant-ligatures", {} },
     .{ "font-variant-numeric", {} },   .{ "font-optical-sizing", {} },     .{ "text-align", {} },            .{ "vertical-align", {} },
-    .{ "background", {} },             .{ "background-color", {} },        .{ "border", {} },                .{ "margin", {} },
+    .{ "background", {} },             .{ "border", {} },                  .{ "margin", {} },
     .{ "padding", {} },                .{ "width", {} },                   .{ "height", {} },                .{ "position", {} },
     .{ "z-index", {} },                .{ "max-width", {} },               .{ "text-shadow", {} },           .{ "box-shadow", {} },
     .{ "white-space-collapse", {} },

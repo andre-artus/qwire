@@ -151,6 +151,8 @@ pub const Property = enum(u8) {
     opacity,
     /// Not inherited, but propagated: see `Style.decorations`.
     text_decoration,
+    /// On the outermost <svg>: paints its canvas.
+    background_color,
     display,
     overflow,
     clip_path,
@@ -193,7 +195,7 @@ pub const Property = enum(u8) {
         return switch (p) {
             // CSS Compositing: mix-blend-mode and isolation have no presentation attributes.
             // Nor font-kerning and font-variation-settings (not in SVG 2's list).
-            .font, .marker, .transform, .white_space, .mix_blend_mode, .isolation, .font_kerning, .font_variation_settings => false,
+            .font, .marker, .transform, .white_space, .mix_blend_mode, .isolation, .font_kerning, .font_variation_settings, .background_color => false,
             else => true,
         };
     }

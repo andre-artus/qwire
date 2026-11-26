@@ -183,6 +183,7 @@ const Collector = struct {
             switch (b.doc.tag(child)) {
                 .text_node => try c.text(b.doc.text(child), child, s, shift),
                 .tspan, .a => {
+                    if (!b.passesConditions(child)) continue; // systemLanguage and the like
                     const cs = try b.scratch.create(Style);
                     cs.* = try b.styler.compute(child, s);
                     if (!cs.display) continue;
