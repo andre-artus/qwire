@@ -485,6 +485,98 @@ fn recordOver(s: *State, rec: *d2d.DeviceContext, under: ?*d2d.Image, from: usiz
     return list;
 }
 
+/// A filter's result, and what has to stay alive until it's drawn.
+const FilterRun = struct {
+    output: *d2d.Image,
+    /// The device transform to draw `output` with.
+    rest: g.Matrix,
+    graph: filter.Graph,
+    lists: std.ArrayList(*d2d.CommandList) = .empty,
+    gpa: std.mem.Allocator,
+
+    fn deinit(r: *FilterRun) void {
+        for (r.lists.items) |l| win.release(l);
+        r.lists.deinit(r.gpa);
+        r.graph.release();
+    }
+};
+
+/// Runs the filter of the `push_filter` group whose content is [from, to): the content and
+/// the drawings it needs are recorded on `rec`, and the effect graph built on the main
+/// context. `background` is the backdrop (device space), for BackgroundImage.
+fn runFilter(s: *State, rec: *d2d.DeviceContext, fg: dr.Command.FilterGroup, from: usize, to: usize, aux: *Aux, level: usize, background: ?*d2d.Image) Error!FilterRun {
+    // The filter works in the filtered element's user space. Under rotation or skew its
+    // regions aren't device rectangles, so it runs in that space scaled to device
+    // resolution (`fs`), and the result is drawn through the rest (`rest`).
+    const full = fg.transform.then(s.base);
+    var fs = full;
+    var rest: g.Matrix = .identity;
+    var fsub = s.*;
+    if (@abs(full.b) > 1e-6 or @abs(full.c) > 1e-6) aligned: {
+        const sx = @sqrt(full.a * full.a + full.b * full.b);
+        const sy = @sqrt(full.c * full.c + full.d * full.d);
+        const user = fg.transform.invert() orelse break :aligned;
+        if (!(sx > 0) or !(sy > 0)) break :aligned;
+        fs = g.Matrix.scale(sx, sy);
+        rest = full.pre(g.Matrix.scale(1 / sx, 1 / sy));
+        fsub.base = user.then(fs);
+    }
+    var run: FilterRun = .{ .output = undefined, .rest = rest, .graph = .{ .dc = s.dc, .gpa = s.gpa, .m = fs }, .gpa = s.gpa };
+    errdefer run.deinit();
+    const flt = &s.d.filters.items[fg.filter];
+    // The content, in that space.
+    const list = try recordRange(&fsub, rec, from, to, aux, level);
+    try run.lists.append(s.gpa, list);
+    // Drawings in the filtered element's user space: feImage, the paint floods.
+    const drawing = struct {
+        fn f(st: *State, r: *FilterRun, re: *d2d.DeviceContext, sub0: State, cmds: []const dr.Command, base: g.Matrix, ax: *Aux, lvl: usize) Error!?*d2d.Image {
+            if (cmds.len == 0) return null;
+            var sub = sub0;
+            sub.cmds = cmds;
+            sub.base = base;
+            const l = try recordRange(&sub, re, 0, cmds.len, ax, lvl);
+            try r.lists.append(st.gpa, l);
+            return l.image();
+        }
+    }.f;
+    var images: [64]?*d2d.Image = @splat(null);
+    for (flt.primitives, 0..) |p, k| {
+        if (k >= images.len) break;
+        if (p.op != .image) continue;
+        images[k] = try drawing(s, &run, rec, fsub, p.op.image.commands, fs, aux, level);
+    }
+    const fill = try drawing(s, &run, rec, fsub, flt.fill, fs, aux, level);
+    const stroke = try drawing(s, &run, rec, fsub, flt.stroke, fs, aux, level);
+    // The backdrop in the filter's space.
+    var bg = background;
+    if (background) |b| if (!std.meta.eql(rest, g.Matrix.identity)) {
+        const inv = rest.invert() orelse g.Matrix.identity;
+        const l = try recordImages(rec, null, b, inv);
+        try run.lists.append(s.gpa, l);
+        bg = l.image();
+    };
+    run.output = try run.graph.build(flt, list.image(), .{ .images = &images, .fill = fill, .stroke = stroke, .background = bg });
+    return run;
+}
+
+/// A command list of `under` (device space) with `over` drawn on it through `over_t`.
+fn recordImages(rec: *d2d.DeviceContext, under: ?*d2d.Image, over: *d2d.Image, over_t: g.Matrix) Error!*d2d.CommandList {
+    const list = try rec.createCommandList();
+    errdefer win.release(list);
+    rec.setTarget(list.image());
+    rec.beginDraw();
+    if (under) |u| {
+        rec.setTransform(.identity);
+        rec.drawImage(u);
+    }
+    rec.setTransform(toD2D(over_t));
+    rec.drawImage(over);
+    rec.endDraw() catch {};
+    rec.setTarget(null);
+    try list.close();
+    return list;
+}
+
 /// The `pop` for the `push` at `open`.
 fn matchingGroupPop(cmds: []const dr.Command, open: usize) usize {
     var depth: usize = 0;
@@ -515,14 +607,20 @@ fn matchingBlendPop(cmds: []const dr.Command, open: usize) usize {
 }
 
 /// Whether [from, to) has blended content at its own level (not inside a nested group).
-fn hasDirectBlend(cmds: []const dr.Command, from: usize, to: usize) bool {
+/// Whether [from, to) has content at its own level (not inside a nested group) that needs
+/// the backdrop: blended content, or a filter using BackgroundImage.
+fn hasDirectBlend(d: *const dr.Drawing, cmds: []const dr.Command, from: usize, to: usize) bool {
     var depth: usize = 0;
     for (cmds[from..to]) |c| switch (c) {
         .push_blend => {
             if (depth == 0) return true;
             depth += 1;
         },
-        .push, .push_filter, .push_mask => depth += 1,
+        .push_filter => |fg| {
+            if (depth == 0 and d.filters.items[fg.filter].background) return true;
+            depth += 1;
+        },
+        .push, .push_mask => depth += 1,
         .pop, .pop_filter, .pop_mask, .pop_blend => depth -|= 1,
         else => {},
     };
@@ -543,6 +641,11 @@ fn playBlended(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error
     }
     var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = s.base };
     defer graph.release();
+    var runs: std.ArrayList(FilterRun) = .empty;
+    defer {
+        for (runs.items) |*r| r.deinit();
+        runs.deinit(s.gpa);
+    }
     var acc: ?*d2d.Image = null;
     var seg = from;
     var depth: usize = 0;
@@ -570,7 +673,32 @@ fn playBlended(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error
             try lists.append(s.gpa, src);
             acc = try graph.blend(src.image(), back.image(), bl.mode);
         },
-        .push, .push_filter, .push_mask => depth += 1,
+        .push_filter => |fg| {
+            if (depth > 0 or !s.d.filters.items[fg.filter].background) {
+                depth += 1;
+                continue;
+            }
+            // A filter using the backdrop: it gets everything before it, and its result
+            // goes over that as usual.
+            const close = @min(matchingPop(cmds, i), to);
+            defer {
+                seg = @min(close + 1, to);
+                i = close;
+            }
+            const r = rec orelse {
+                try playRange(s, seg, i, aux, level);
+                try playRange(s, i + 1, close, aux, level); // too deep: unfiltered
+                continue;
+            };
+            const back = try recordOver(s, r, acc, seg, i, aux, level);
+            try lists.append(s.gpa, back);
+            try runs.append(s.gpa, try runFilter(s, r, fg, i + 1, close, aux, level, back.image()));
+            const run = &runs.items[runs.items.len - 1];
+            const both = try recordImages(r, back.image(), run.output, run.rest);
+            try lists.append(s.gpa, both);
+            acc = both.image();
+        },
+        .push, .push_mask => depth += 1,
         .pop, .pop_filter, .pop_mask, .pop_blend => depth -|= 1,
         else => {},
     };
@@ -587,7 +715,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
     const cmds = s.cmds;
     s.aux = aux;
     s.level = level;
-    if (hasDirectBlend(cmds, from, to)) return playBlended(s, from, to, aux, level);
+    if (hasDirectBlend(d, cmds, from, to)) return playBlended(s, from, to, aux, level);
     var depth: u32 = 0;
     defer while (depth > 0) : (depth -= 1) dc.popLayer();
     var i = from;
@@ -659,7 +787,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
             // A group is isolated: blended content in it blends with the group's own
             // content only, so it's played as a group of its own.
             const close = @min(matchingGroupPop(cmds, i), to);
-            if (hasDirectBlend(cmds, i + 1, close)) {
+            if (hasDirectBlend(d, cmds, i + 1, close)) {
                 dc.pushLayer(params);
                 defer dc.popLayer();
                 defer i = close;
@@ -683,46 +811,11 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 try playRange(s, i + 1, close, aux, level);
                 continue;
             };
-            // The filter works in the filtered element's user space. Under rotation or skew
-            // its regions aren't device rectangles, so it runs in that space scaled to device
-            // resolution (`fs`), and the result is drawn through the rest (`rest`).
-            const full = fg.transform.then(s.base);
-            var fs = full;
-            var rest: g.Matrix = .identity;
-            var fsub = s.*;
-            if (@abs(full.b) > 1e-6 or @abs(full.c) > 1e-6) aligned: {
-                const sx = @sqrt(full.a * full.a + full.b * full.b);
-                const sy = @sqrt(full.c * full.c + full.d * full.d);
-                const user = fg.transform.invert() orelse break :aligned;
-                if (!(sx > 0) or !(sy > 0)) break :aligned;
-                fs = g.Matrix.scale(sx, sy);
-                rest = full.pre(g.Matrix.scale(1 / sx, 1 / sy));
-                fsub.base = user.then(fs);
-            }
-            // Record the content (in that space) into a command list...
-            const list = try recordRange(&fsub, rec, i + 1, close, aux, level);
-            defer win.release(list);
-            // ...and draw it through the filter's effect graph.
-            var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = fs };
-            defer graph.release();
-            // feImage drawings, recorded in device space like the content.
-            const flt = &d.filters.items[fg.filter];
-            var images: [64]?*d2d.Image = @splat(null);
-            var image_lists: [64]?*d2d.CommandList = @splat(null);
-            defer for (image_lists) |x| if (x) |l| win.release(l);
-            for (flt.primitives, 0..) |p, k| {
-                if (k >= images.len) break;
-                if (p.op != .image) continue;
-                var sub = fsub;
-                sub.cmds = p.op.image.commands;
-                sub.base = fs; // the filtered element's user space
-                const il = try recordRange(&sub, rec, 0, p.op.image.commands.len, aux, level);
-                image_lists[k] = il;
-                images[k] = il.image();
-            }
-            const output = try graph.build(flt, list.image(), &images);
-            dc.setTransform(toD2D(rest));
-            dc.drawImage(output);
+            // (A filter using the backdrop is played by playBlended; here it has none.)
+            var run = try runFilter(s, rec, fg, i + 1, close, aux, level, null);
+            defer run.deinit();
+            dc.setTransform(toD2D(run.rest));
+            dc.drawImage(run.output);
         },
         .pop_filter => {},
         .push_mask => |mg| {

@@ -38,9 +38,39 @@ filters/feConvolveMatrix/divisor=0                      spec=edge          # Fil
 paint-servers/radialGradient/fr=0.5                     spec=firefox       # SVG 2 and canvas: identical circles paint nothing (Edge and resvg paint a disc)
 filters/filter/in=FillPaint                             spec=firefox       # the fill paint flooding the filter region (Edge, resvg and we use SourceGraphic)
 filters/filter/in=StrokePaint                           spec=firefox       # the stroke paint flooding the filter region (Edge, resvg and we use SourceGraphic)
+filters/filter/in=FillPaint-with-gradient              spec=firefox       # as in=FillPaint
+filters/filter/in=FillPaint-with-pattern               spec=firefox       # as in=FillPaint
+filters/filter/in=FillPaint-with-target-on-g           spec=firefox       # as in=FillPaint
+filters/filter/in=FillPaint-on-g-without-children      # undefined (resvg's title)
 
 # None follows the spec.
-filters/filter/in=BackgroundImage                       spec=none          # the backdrop under the filter region (Firefox: transparent; Edge, resvg, we: SourceGraphic)
+filters/filter/in=BackgroundImage                       spec=none          # the backdrop under the filter region: Firefox draws
+#   transparent, Edge and resvg SourceGraphic; we draw the backdrop (as for mix-blend-mode)
+# Filter Effects 1: the backdrop (enable-background is gone); no browser draws it
+filters/filter/in=BackgroundAlpha                       spec=none
+filters/filter/in=BackgroundAlpha-with-enable-background spec=none
+filters/filter/in=BackgroundImage-with-enable-background spec=none
+filters/enable-background/accumulate                    spec=none
+filters/enable-background/accumulate-with-new           spec=none
+filters/enable-background/filter-on-shape               spec=none
+filters/enable-background/inherit                       spec=none
+filters/enable-background/new                           spec=none
+filters/enable-background/new-with-invalid-region-1     spec=none
+filters/enable-background/new-with-invalid-region-2     spec=none
+filters/enable-background/new-with-invalid-region-3     spec=none
+filters/enable-background/new-with-region               spec=none
+filters/enable-background/shapes-after-filter           spec=none
+filters/enable-background/stop-on-the-first-new-1       spec=none
+filters/enable-background/stop-on-the-first-new-2       spec=none
+filters/enable-background/with-clip-path                spec=none
+filters/enable-background/with-filter                   spec=none
+filters/enable-background/with-filter-on-the-same-element spec=none
+filters/enable-background/with-mask                     spec=none
+filters/enable-background/with-opacity-1                spec=none
+filters/enable-background/with-opacity-2                spec=none
+filters/enable-background/with-opacity-3                spec=none
+filters/enable-background/with-opacity-4                spec=none
+filters/enable-background/with-transform                spec=none
 
 # Not decided: the references disagree and the spec is unclear, or it's undefined behaviour.
 filters/feConvolveMatrix/bias=-0.5                      # Edge and we agree; Firefox differs

@@ -31,6 +31,10 @@ const Ctx = struct {
     obb_primitives: bool,
     names: std.StringHashMapUnmanaged(u32) = .empty,
     prims: std.ArrayList(F.Primitive) = .empty,
+    /// Inputs used that need more than the source (see F.Filter).
+    uses_fill: bool = false,
+    uses_stroke: bool = false,
+    uses_background: bool = false,
 
     fn a(c: *Ctx) std.mem.Allocator {
         return c.b.alloc();
@@ -71,17 +75,20 @@ const Ctx = struct {
         const v = attrs.trim(c.b.doc.attr(el, name) orelse return c.previous());
         if (std.mem.eql(u8, v, "SourceGraphic")) return .source_graphic;
         if (std.mem.eql(u8, v, "SourceAlpha")) return .source_alpha;
-        if (std.mem.eql(u8, v, "FillPaint") or std.mem.eql(u8, v, "StrokePaint")) {
-            // At risk in Filter Effects 1 and left out by browsers; resvg uses the source
-            // graphic instead, and so do we.
-            c.b.reportOnce(.approximation, c.b.loc(el), v, "filter input {s} is drawn as SourceGraphic (as resvg does)", .{v});
-            return .source_graphic;
+        // Filter Effects 1: FillPaint and StrokePaint are the element's paints flooding the
+        // filter region (as Firefox draws them); BackgroundImage and BackgroundAlpha the
+        // backdrop under it (what's drawn before the element in its isolated group).
+        if (std.mem.eql(u8, v, "FillPaint")) {
+            c.uses_fill = true;
+            return .fill_paint;
+        }
+        if (std.mem.eql(u8, v, "StrokePaint")) {
+            c.uses_stroke = true;
+            return .stroke_paint;
         }
         if (std.mem.eql(u8, v, "BackgroundImage") or std.mem.eql(u8, v, "BackgroundAlpha")) {
-            // The background comes from SVG 1.1's enable-background, which browsers never
-            // implemented; resvg uses the source graphic for both, and so do we.
-            c.b.reportOnce(.approximation, c.b.loc(el), v, "filter input {s} is drawn as SourceGraphic (as resvg does)", .{v});
-            return .source_graphic;
+            c.uses_background = true;
+            return if (v[10] == 'I') .background_image else .background_alpha;
         }
         if (c.names.get(v)) |i| return .{ .result = i };
         // A reference to a result that doesn't exist (yet) means the default input.
@@ -251,7 +258,37 @@ pub fn build(b: *Builder, id: []const u8, user: u32, user_style: *const Style) b
         if (try primitive(&c, p) == .invalid) return .hidden;
     }
     if (c.prims.items.len == 0) return .hidden; // an empty filter makes the element transparent
-    return .{ .filter = try b.d.addFilter(.{ .region = region, .primitives = c.prims.items }) };
+    return .{ .filter = try b.d.addFilter(.{
+        .region = region,
+        .primitives = c.prims.items,
+        .fill = if (c.uses_fill) try paintFlood(b, user_style.fill, user, user_style, bbox, region) else &.{},
+        .stroke = if (c.uses_stroke) try paintFlood(b, user_style.stroke, user, user_style, bbox, region) else &.{},
+        .background = c.uses_background,
+    }) };
+}
+
+/// A paint flooding a region, as a drawing (the element's user space): FillPaint and
+/// StrokePaint.
+fn paintFlood(b: *Builder, p: style_mod.Paint, user: u32, user_style: *const Style, bbox: ?Rect, region: Rect) build_mod.Error![]const draw.Command {
+    const saved = b.d.commands;
+    b.d.commands = .empty;
+    defer b.d.commands = saved;
+    if (try b.paintFor(p, user_style, bbox, user, .identity)) |paint| {
+        // The paint has "conceptually infinite extent": well beyond the region, so that a
+        // blur of it doesn't fade at the region's edge.
+        const m = @max(region.w, region.h);
+        const r: Rect = .{ .x = region.x - m, .y = region.y - m, .w = region.w + 2 * m, .h = region.h + 2 * m };
+        const g = b.gpa;
+        b.pb.reset();
+        try b.pb.moveTo(g, .{ .x = r.x, .y = r.y });
+        try b.pb.lineTo(g, .{ .x = r.right(), .y = r.y });
+        try b.pb.lineTo(g, .{ .x = r.right(), .y = r.bottom() });
+        try b.pb.lineTo(g, .{ .x = r.x, .y = r.bottom() });
+        try b.pb.close(g);
+        const pi = try b.d.addPath(try b.pb.finish(b.alloc(), .nonzero));
+        try b.d.add(.{ .fill = .{ .path = pi, .paint = paint } });
+    }
+    return b.d.commands.items;
 }
 
 fn parsePair(v: []const u8) ?[2]f32 {
@@ -275,6 +312,9 @@ pub fn buildList(b: *Builder, items: []const style_mod.FilterItem, user: u32, us
     var prims: std.ArrayList(F.Primitive) = .empty;
     var region: Rect = bbox;
     var current: F.Input = .source_graphic;
+    var fill: []const draw.Command = &.{};
+    var stroke: []const draw.Command = &.{};
+    var background = false;
     // The function equivalents run in sRGB, as browsers and resvg do; url() filters keep
     // their own color-interpolation-filters.
     const linear = false;
@@ -302,6 +342,9 @@ pub fn buildList(b: *Builder, items: []const style_mod.FilterItem, user: u32, us
             }
             const offset: u32 = @intCast(prims.items.len);
             for (f.primitives) |p| try prims.append(a, try remap(a, p, current, alpha_of_current, offset));
+            if (f.fill.len > 0) fill = f.fill;
+            if (f.stroke.len > 0) stroke = f.stroke;
+            background = background or f.background;
             region = Rect.unite(region, f.region);
             current = .{ .result = @intCast(prims.items.len - 1) };
         },
@@ -313,7 +356,7 @@ pub fn buildList(b: *Builder, items: []const style_mod.FilterItem, user: u32, us
         },
     };
     if (prims.items.len == 0) return .unfiltered;
-    return .{ .filter = try b.d.addFilter(.{ .region = region, .primitives = prims.items }) };
+    return .{ .filter = try b.d.addFilter(.{ .region = region, .primitives = prims.items, .fill = fill, .stroke = stroke, .background = background }) };
 }
 
 fn remapIn(in: F.Input, source: F.Input, alpha: ?u32, offset: u32) F.Input {
@@ -321,7 +364,7 @@ fn remapIn(in: F.Input, source: F.Input, alpha: ?u32, offset: u32) F.Input {
         .source_graphic => source,
         .source_alpha => if (alpha) |i| .{ .result = i } else .source_alpha,
         .result => |i| .{ .result = i + offset },
-        .transparent => .transparent,
+        else => in,
     };
 }
 

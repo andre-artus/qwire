@@ -19,7 +19,14 @@ pub const Input = union(enum) {
     source_alpha,
     /// The result of an earlier primitive (its index).
     result: u32,
-    /// BackgroundImage, FillPaint and other inputs without content here.
+    /// The element's fill or stroke paint flooding the filter region (Filter.fill/stroke).
+    fill_paint,
+    stroke_paint,
+    /// The backdrop under the filter region (everything drawn before the element in its
+    /// isolated group), and its alpha. The player supplies it.
+    background_image,
+    background_alpha,
+    /// An input without content.
     transparent,
 };
 
@@ -86,6 +93,21 @@ pub const Filter = struct {
     /// The filter region (user space).
     region: Rect,
     primitives: []const Primitive,
+    /// FillPaint and StrokePaint: drawings of the paints flooding the region (user space).
+    fill: []const @import("drawing.zig").Command = &.{},
+    stroke: []const @import("drawing.zig").Command = &.{},
+    /// Whether BackgroundImage or BackgroundAlpha is used (the player then supplies the
+    /// backdrop).
+    background: bool = false,
+};
+
+/// Images the player supplies for a filter, besides its source: feImage drawings (by
+/// primitive), the paint floods and the backdrop (device space, as the source).
+pub const Extras = struct {
+    images: []const ?*d2d.Image = &.{},
+    fill: ?*d2d.Image = null,
+    stroke: ?*d2d.Image = null,
+    background: ?*d2d.Image = null,
 };
 
 // ------------------------------------------------------------------ the effect graph
@@ -148,6 +170,13 @@ pub const Graph = struct {
             .normal, .plus_lighter => unreachable,
         }));
         return self.out(e);
+    }
+
+    /// An image's alpha alone (black, with its alpha).
+    fn alphaOf(self: *Graph, img: *d2d.Image) Error!*d2d.Image {
+        var m: [20]f32 = @splat(0);
+        m[18] = 1; // alpha row: a' = a
+        return self.colorMatrix(img, m);
     }
 
     fn out(self: *Graph, e: *d2d.Effect) Error!*d2d.Image {
@@ -223,8 +252,8 @@ pub const Graph = struct {
         return self.out(e);
     }
 
-    /// `images[i]` is the recorded drawing of primitive i when it's an feImage.
-    pub fn build(self: *Graph, f: *const Filter, raw_source: *d2d.Image, images: []const ?*d2d.Image) Error!*d2d.Image {
+    pub fn build(self: *Graph, f: *const Filter, raw_source: *d2d.Image, extras: Extras) Error!*d2d.Image {
+        const images = extras.images;
         // The source graphic is clipped to the filter region (the spec's offscreen is that
         // size): primitives near its edge see transparency beyond it.
         const source = try self.crop(try self.pad(raw_source, f.region), f.region);
@@ -232,9 +261,22 @@ pub const Graph = struct {
         defer results.deinit(self.gpa);
         var alpha: ?*d2d.Image = null;
         var last: Result = .{ .img = source, .linear = false };
+        // The backdrop, like the source, within the filter region.
+        const background = if (extras.background) |bg| try self.crop(try self.pad(bg, f.region), f.region) else null;
+        var bg_alpha: ?*d2d.Image = null;
 
         for (f.primitives) |p| {
-            const ctx: InCtx = .{ .graph = self, .results = results.items, .source = source, .alpha = &alpha, .linear = p.linear };
+            const ctx: InCtx = .{
+                .graph = self,
+                .results = results.items,
+                .source = source,
+                .alpha = &alpha,
+                .linear = p.linear,
+                .fill = extras.fill,
+                .stroke = extras.stroke,
+                .background = background,
+                .bg_alpha = &bg_alpha,
+            };
             const img: *d2d.Image = switch (p.op) {
                 .blur => |o| blk: {
                     const in = try ctx.get(o.in);
@@ -592,19 +634,27 @@ const InCtx = struct {
     source: *d2d.Image,
     alpha: *?*d2d.Image,
     linear: bool,
+    fill: ?*d2d.Image,
+    stroke: ?*d2d.Image,
+    background: ?*d2d.Image,
+    bg_alpha: *?*d2d.Image,
 
     /// An input in the primitive's colour space.
     fn get(c: InCtx, in: Input) Error!*d2d.Image {
         var r: Result = switch (in) {
             .source_graphic => .{ .img = c.source, .linear = false },
             .source_alpha => blk: {
-                if (c.alpha.* == null) {
-                    var m: [20]f32 = @splat(0);
-                    m[18] = 1; // alpha row: a' = a
-                    c.alpha.* = try c.graph.colorMatrix(c.source, m);
-                }
+                if (c.alpha.* == null) c.alpha.* = try c.graph.alphaOf(c.source);
                 // Alpha alone is the same in either colour space.
                 break :blk .{ .img = c.alpha.*.?, .linear = c.linear };
+            },
+            .fill_paint => .{ .img = c.fill orelse return c.graph.transparent(), .linear = false },
+            .stroke_paint => .{ .img = c.stroke orelse return c.graph.transparent(), .linear = false },
+            .background_image => .{ .img = c.background orelse return c.graph.transparent(), .linear = false },
+            .background_alpha => blk: {
+                const bg = c.background orelse return c.graph.transparent();
+                if (c.bg_alpha.* == null) c.bg_alpha.* = try c.graph.alphaOf(bg);
+                break :blk .{ .img = c.bg_alpha.*.?, .linear = c.linear };
             },
             .result => |i| if (i < c.results.len) c.results[i] else return c.graph.transparent(),
             .transparent => return c.graph.transparent(),

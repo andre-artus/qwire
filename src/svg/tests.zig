@@ -620,6 +620,27 @@ test "filters: arithmetic coefficients by input; transfer functions on transpare
     try testing.expect(c[0] > 240 and c[3] > 100 and c[3] < 156);
 }
 
+test "filters: FillPaint floods the region; BackgroundImage is the backdrop" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Top: a small blue circle whose FillPaint fills the whole filter region (0..20 x 0..10).
+    // Bottom: in an isolated group, a red square, then an empty-looking element whose filter
+    // shows the backdrop moved 10 to the right.
+    var p = try f.render(head ++
+        \\<filter id='fp' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='10'><feOffset in='FillPaint'/></filter>
+        \\<filter id='bg' filterUnits='userSpaceOnUse' x='0' y='10' width='20' height='10'><feOffset in='BackgroundImage' dx='10'/></filter>
+        \\<circle cx='10' cy='5' r='1' fill='blue' filter='url(#fp)'/>
+        \\<g style='isolation: isolate'><rect y='10' width='10' height='10' fill='red'/>
+        \\<rect y='10' width='1' height='1' fill-opacity='0' filter='url(#bg)'/></g>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 1, 1)); // far from the circle: still the fill
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 15, 15)); // the backdrop, offset
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 5, 15)); // and the backdrop itself, kept
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "filters: flood, offset, composite, blur and an empty filter" {
     var f = try Fixture.init();
     defer f.deinit();
