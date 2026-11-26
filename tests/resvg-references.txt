@@ -208,3 +208,11 @@ masking/mask/recursive-indirect-on-child
 masking/mask/recursive-on-self
 masking/mask/self-recursive
 masking/mask/recursive-on-inherited-marker
+
+# Paint-server tests checked against the browsers. resvg differs; both browsers agree with us:
+paint-servers/pattern/patternContentUnits=objectBoundingBox    spec=edge,firefox
+paint-servers/pattern/patternUnits=objectBoundingBox           spec=edge,firefox
+paint-servers/pattern/patternUnits=objectBoundingBox-with-percent  spec=edge,firefox
+paint-servers/pattern/patternUnits=userSpaceOnUse-with-percent spec=edge,firefox
+paint-servers/pattern/with-x-and-y                             spec=edge,firefox
+paint-servers/pattern/recursive-on-child                       # Firefox agrees with us; Edge 1.2%, resvg 1.9%
