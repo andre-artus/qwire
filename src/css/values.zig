@@ -178,6 +178,12 @@ fn alphaOf(t: Token) ?f32 {
 fn rgbFn(args: []const Token) ?Rgba {
     var buf: [4]Token = undefined;
     const c = components(args, &buf) orelse return null;
+    // The legacy, comma-separated syntax takes all numbers or all percentages (CSS Color 4
+    // §5.1); only the modern one mixes them (and allows `none`).
+    const legacy = for (args) |t| {
+        if (t.kind == .comma) break true;
+    } else false;
+    if (legacy) for (c[1..3]) |t| if (t.kind != c[0].kind or t.kind == .ident) return null;
     var rgb: [3]f32 = undefined;
     for (c[0..3], 0..) |t, i| rgb[i] = switch (t.kind) {
         .number => clamp01(@as(f32, @floatCast(t.number)) / 255),

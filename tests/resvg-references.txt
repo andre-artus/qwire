@@ -184,3 +184,27 @@ structure/symbol/with-transform                          spec=edge,firefox
 # Within 1% of a browser:
 structure/image/external-svg-with-transform              # resvg 1.1%, Edge 0%, Firefox 0.1%
 structure/transform-origin/on-text-path                  # resvg 1.2%, Edge 1.1%, Firefox 0.6%
+
+# Painting tests checked against the browsers. Fixed here, all three references agreeing:
+painting/fill/rgba-0-50percent-0-0.5                     spec=resvg,edge,firefox  # legacy rgba() can't mix numbers and percentages
+painting/overflow/inherit-on-marker-without-parent       spec=resvg,edge,firefox  # inherit takes the parent's visible
+painting/stroke/gradient-with-objectBoundingBox-and-fallback-on-lines   spec=resvg,edge,firefox  # no box: the fallback colour
+painting/stroke/pattern-with-objectBoundingBox-fallback-on-zero-bbox-shape  spec=resvg,edge,firefox
+# resvg differs; both browsers agree with us:
+painting/fill/invalid-FuncIRI-with-a-currentColor-fallback   spec=edge,firefox
+painting/fill/invalid-FuncIRI-with-a-fallback-color      spec=edge,firefox
+painting/marker/marker-on-circle                         spec=edge,firefox
+painting/marker/marker-on-rect                           spec=edge,firefox
+painting/marker/marker-on-rounded-rect                   spec=edge,firefox
+painting/stroke-width/negative                           spec=edge,firefox
+painting/marker/recursive-via-pattern                    # Firefox agrees with us; Edge 1.1%, resvg 3.2%
+painting/image-rendering/on-feImage                      # Firefox agrees with us; Edge differs
+painting/image-rendering/optimizeSpeed                   # Firefox agrees with us; Edge differs
+# Mask cycles (SVG 2: an error, outcome undefined). We draw unmasked, as Edge and resvg do;
+# Firefox doesn't draw the element. All three draw a directly self-masked element unmasked.
+painting/marker/recursive-via-mask
+masking/mask/recursive
+masking/mask/recursive-indirect-on-child
+masking/mask/recursive-on-self
+masking/mask/self-recursive
+masking/mask/recursive-on-inherited-marker

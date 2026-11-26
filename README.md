@@ -139,10 +139,10 @@ fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`
 | Fonts | colour fonts (COLR layers, CBDT/sbix/PNG bitmaps and OpenType-SVG glyphs, by DirectWrite and Direct2D; COLRv1 paint trees need Windows 11), installed fonts, font files the host brings (`Context.Options.font_files`, found first), family aliases, `text-rendering` (`geometricPrecision` draws plain outlines; `auto` follows `BuildOptions.outline_text`, off by default: hinted like browsers) | |
 
 The goal is the spec (its latest revision); resvg's suite is a convenient corpus, and its
-references, Edge's and Firefox's are evidence, not targets. 1,700 of the resvg suite's
+references, Edge's and Firefox's are evidence, not targets. 1,713 of the resvg suite's
 1,755 scored tests are within 1% of pixels of a reference that follows the spec: resvg's own
 (at 300 px), or for the tests in `tests/resvg-references.txt`, the browsers named there. By
-category: shapes 128/133, painting 300/314, structure 267/267, paint servers 157/163,
+category: shapes 128/133, painting 313/314, structure 267/267, paint servers 157/163,
 filters 388/391, text 362/387, masking 98/100. 25 tests have no reference that follows the
 spec (BackgroundImage and the old enable-background tests: no browser draws the backdrop)
 and are judged on review. The review page's **references disagree** view lists the tests where

@@ -429,6 +429,10 @@ pub const Styler = struct {
                 if (field.len > 0) @field(s, field) = @field(src_style, field);
             },
         }
+        // overflow left unset means the UA default (hidden on viewport elements, else
+        // visible); inheriting takes the parent's value, which for a parent without one is
+        // visible (the root, groups).
+        if (p == .overflow and from_parent and s.overflow == null) s.overflow = .visible;
     }
 
     /// Returns false if the value is invalid for the property.

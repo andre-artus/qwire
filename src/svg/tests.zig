@@ -133,6 +133,22 @@ test "use, symbol, inheritance into the instance" {
     try testing.expect(f.diags.has(.reference));
 }
 
+test "legacy rgba() can't mix numbers and percentages; an objectBoundingBox paint on a line uses its fallback" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try f.render(head ++
+        \\<linearGradient id='g'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>
+        \\<rect width='10' height='10' fill='rgba(0, 50%, 0, 1)'/>
+        \\<rect x='10' width='10' height='10' fill='rgb(0 50% 0)'/>
+        \\<line x1='0' y1='15' x2='20' y2='15' stroke='url(#g) lime' stroke-width='4'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 0, 255 }, px(p, 5, 5)); // invalid: the initial fill, black
+    try expectColor(.{ 0, 128, 0, 255 }, px(p, 15, 5)); // the modern syntax mixes them
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 10, 15)); // no box for the gradient: lime
+}
+
 test "root background-color paints the canvas; a use containing its target draws nothing" {
     var f = try Fixture.init();
     defer f.deinit();

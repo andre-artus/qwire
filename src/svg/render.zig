@@ -393,7 +393,9 @@ pub const Builder = struct {
             return .unmasked;
         }
         if (b.active.contains(el)) {
-            // Undefined in the spec; resvg draws unmasked, which also shows something.
+            // Circular references are errors (SVG 2) with no defined outcome: drawn unmasked,
+            // as Edge and resvg do (Firefox doesn't draw the element; all three draw a
+            // directly self-masked element unmasked).
             diag.reportFallback(b.diags, .reference, b.loc(user), "mask '#{s}' refers to itself", .{id}, "drawn unmasked", .{});
             return .unmasked;
         }
@@ -1184,8 +1186,10 @@ pub const Builder = struct {
         const obb = if (b.chainAttr(el, "gradientUnits")) |u| !std.mem.eql(u8, attrs.trim(u.value), "userSpaceOnUse") else true;
         var units: Matrix = .identity;
         if (obb) {
-            const box = bbox orelse return null;
-            if (!(box.w > 0) or !(box.h > 0)) return null; // not rendered (SVG 2 §14.2)
+            // Without a box to map to, the paint can't apply: the fallback colour is used
+            // if one's given (as browsers do), else nothing (SVG 2 §14.2).
+            const box = bbox orelse return error.InvalidReference;
+            if (!(box.w > 0) or !(box.h > 0)) return error.InvalidReference;
             units = .{ .a = box.w, .d = box.h, .e = box.x, .f = box.y };
         }
         var gt: Matrix = .identity;
@@ -1279,8 +1283,9 @@ pub const Builder = struct {
             } else v[i] = b.length(l, if (i % 2 == 0) .x else .y, st);
         }
         if (obb) {
-            const box = bbox orelse return null;
-            if (!(box.w > 0) or !(box.h > 0)) return null;
+            // As for gradients: the fallback colour, if any.
+            const box = bbox orelse return error.InvalidReference;
+            if (!(box.w > 0) or !(box.h > 0)) return error.InvalidReference;
             v = .{ box.x + v[0] * box.w, box.y + v[1] * box.h, v[2] * box.w, v[3] * box.h };
         }
         if (!(v[2] > 0) or !(v[3] > 0)) return null; // disables the paint (none)
