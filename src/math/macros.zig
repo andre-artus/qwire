@@ -37,7 +37,8 @@ pub const Macros = struct {
         var m = Macros.init(gpa);
         errdefer m.deinit();
         const a = m.arena.allocator();
-        const toks = try lexer.tokenize(a, source, .{ .diagnostics = diags });
+        const owned = try a.dupe(u8, source);
+        const toks = try lexer.tokenize(a, owned, .{ .diagnostics = diags });
         var exp = try Expander.init(a, toks, &m, .{ .diagnostics = diags });
         while (true) {
             const t = exp.peekNonSpace();
@@ -54,7 +55,8 @@ pub const Macros = struct {
 
     pub fn define(self: *Macros, name: []const u8, expansion: []const u8, num_args: u4, diags: ?*diag.Diagnostics) Error!void {
         const a = self.arena.allocator();
-        const toks = try lexer.tokenize(a, expansion, .{ .diagnostics = diags });
+        const owned = try a.dupe(u8, expansion);
+        const toks = try lexer.tokenize(a, owned, .{ .diagnostics = diags });
         const body = if (toks.len > 0 and toks[toks.len - 1].kind == .eof) toks[0 .. toks.len - 1] else toks;
         try self.map.put(a, try a.dupe(u8, name), .{ .num_args = num_args, .body = body });
     }
