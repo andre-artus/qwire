@@ -577,7 +577,12 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             } else try units.append(b.scratch, @intCast(ch.cp));
         }
         const st = run[0].style;
-        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning or run[0].level & 1 == 1, .locale = st.lang, .rtl = run[0].level & 1 == 1, .sideways = run[0].upright, .small_caps = st.small_caps });
+        // Optional ligatures go when letters are spaced apart (CSS Text 3 §8.2), which
+        // letter-spacing doesn't do in cursive scripts.
+        const cursive = for (run) |ch| {
+            if (isCursive(ch.cp)) break true;
+        } else false;
+        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0 or cursive, .kerning = st.kerning, .locale = st.lang, .rtl = run[0].level & 1 == 1, .sideways = run[0].upright, .small_caps = st.small_caps });
         const base: u32 = @intCast(glyphs.items.len);
         try glyphs.appendSlice(b.scratch, shaped.glyphs);
         try advances.appendSlice(b.scratch, shaped.advances);
@@ -614,7 +619,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         var n: usize = 0;
         for (range) |ch| if (ch.gn > 0 and !ch.sized) {
             advances_sum += ch.advance;
-            spacing += ch.extra + ch.style.letter_spacing + (if (ch.cp == ' ') ch.style.word_spacing else 0);
+            spacing += ch.extra + letterSpacing(&ch) + (if (ch.cp == ' ') ch.style.word_spacing else 0);
             n += 1;
         };
         if (n == 0) continue;
@@ -675,18 +680,27 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
         // The anchor point: the chunk's start position, moved by its first dx.
         const anchor = x + chunk[0].dx;
         try visualOrder(b.scratch, chunk, &order);
-        for (order.items, 0..) |k, v| {
+        // The chunk is laid out in visual order, then each character moves by the dx and dy
+        // accumulated up to it in logical order (SVG 2 §11.8.3, "apply dx and dy"; browsers
+        // and resvg agree). px and py hold the shifts meanwhile.
+        var sx: f32 = 0;
+        var sy: f32 = 0;
+        for (chunk) |*ch| {
+            sx += ch.dx;
+            sy += ch.dy;
+            ch.px = sx;
+            ch.py = sy;
+        }
+        for (order.items) |k| {
             const ch = &chunk[k];
-            // dx and dy go by visual position within the chunk (as resvg does; the same
-            // as logical for left-to-right text).
-            x += chunk[v].dx;
-            y += chunk[v].dy;
-            ch.px = x;
-            ch.py = y + baselineShift(ch, root_style, vertical);
+            ch.px += x;
+            ch.py += y + baselineShift(ch, root_style, vertical);
             // letter-spacing applies per cluster (typographic character unit).
-            if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing + ch.extra;
+            if (ch.gn > 0) x += ch.advance + letterSpacing(ch) + ch.extra;
             if (ch.cp == ' ') x += ch.style.word_spacing;
         }
+        x += sx;
+        y += sy;
         prev_end = finishChunk(chunk, paths, anchor);
         // Path text comes out in user space: back into the turned frame for vertical text.
         if (vertical and chunk[0].path != null) {
@@ -761,10 +775,31 @@ fn finishChunk(chunk: []Char, paths: []TextPath, anchor: f32) ?draw.Point {
     return end;
 }
 
+/// letter-spacing after a cluster: none in cursive scripts, where it would break the joins
+/// (CSS Text 3 §8.2.1, as browsers do).
+fn letterSpacing(ch: *const Char) f32 {
+    return if (isCursive(ch.cp)) 0 else ch.style.letter_spacing;
+}
+
+/// Characters of the cursive scripts CSS Text 3 names (§8.2.1) and their kin: Arabic, Syriac,
+/// N'Ko, Mandaic, Mongolian, Phags-pa, Hanifi Rohingya, Adlam, Manichaean, Psalter Pahlavi,
+/// Sogdian and Old Uyghur.
+fn isCursive(cp: u21) bool {
+    const ranges = [_][2]u21{
+        .{ 0x0600, 0x06FF }, .{ 0x0700, 0x074F }, .{ 0x0750, 0x077F }, .{ 0x07C0, 0x07FF },
+        .{ 0x0840, 0x085F }, .{ 0x0860, 0x086F }, .{ 0x0870, 0x08FF }, .{ 0x1800, 0x18AF },
+        .{ 0xA840, 0xA87F }, .{ 0xFB50, 0xFDFF }, .{ 0xFE70, 0xFEFF }, .{ 0x10AC0, 0x10AFF },
+        .{ 0x10B80, 0x10BAF }, .{ 0x10D00, 0x10D3F }, .{ 0x10EC0, 0x10EFF }, .{ 0x10F30, 0x10FAF },
+        .{ 0x11660, 0x1167F }, .{ 0x1E900, 0x1E95F },
+    };
+    for (ranges) |r| if (cp >= r[0] and cp <= r[1]) return true;
+    return false;
+}
+
 /// Whether `c` can be shaped in the same run as the run starting at `start`.
 fn sameRun(start: Char, c: Char) bool {
-    // (font-kerning: none leaves right-to-left runs kerned: in Arabic and Hebrew fonts `kern`
-    // does part of the joining, and browsers keep it.)
+    // (font-kerning: none switches `kern` off in every script, as browsers do; DirectWrite's
+    // Arabic shaper applies it regardless.)
     // Shaping runs break where shaping's inputs change, and at chunks (an absolute x or y:
     // browsers don't kern across them). Relative positions (dx, dy, rotate) apply to the
     // shaped result, as browsers do, so "Te" keeps its kerning under dx.
@@ -1035,7 +1070,7 @@ fn decorations(b: *Builder, lay: Layout, el: u32, s: *const Style, m: Matrix, fm
                 const thick_units: f32 = @floatFromInt(if (kind == .through) met.strikethrough_thickness else met.underline_thickness);
                 const h = @max(thick_units, 1) * sc;
                 const top = -pos * sc - h / 2;
-                var w = ch.advance + ch.style.letter_spacing + ch.extra;
+                var w = ch.advance + letterSpacing(&ch) + ch.extra;
                 if (ch.cp == ' ') w += ch.style.word_spacing;
                 const rotated = ch.rotate != null and ch.rotate.? != 0;
                 if (!rotated) {

@@ -21,7 +21,7 @@ painting/fill/rgba-0-127-0-50percent                    spec=edge,firefox  # rgb
 text/font-size/named-value                              spec=edge,firefox  # medium is 16 px (resvg: 12 px)
 text/textPath/side=right                                spec=edge,firefox  # SVG 2 reverses the path (resvg ignores side)
 text/unicode-bidi/bidi-override                         spec=edge,firefox  # resvg ignores bidi-override
-text/writing-mode/tb-and-punctuation                    spec=edge,firefox  # vertical punctuation forms (resvg: horizontal)
+text/writing-mode/tb-and-punctuation                     spec=none  # browsers lack 'Mplus 1p' (installed as 'M PLUS 1p'); renamed, Edge is within 0.7% of ours; vertical punctuation forms (resvg: horizontal)
 text/direction/rtl                                      spec=edge,firefox  # rtl text anchored at its right end
 filters/fePointLight/primitiveUnits=objectBoundingBox   spec=edge,firefox  # light positions follow primitiveUnits
 filters/feSpotLight/primitiveUnits=objectBoundingBox    spec=edge,firefox  # light positions follow primitiveUnits
@@ -145,10 +145,10 @@ text/alignment-baseline/two-textPath-with-middle-on-first # resvg 1.5%, Edge 1.2
 text/color-font/colrv1                                   # resvg 3.2%, Edge 2.4%, Firefox 2.5%
 text/color-font/compound-emojis                          # resvg 2.0%, Edge 2.9%, Firefox 2.9%
 text/color-font/compound-emojis-and-coordinates-list     # resvg 5.9%, Edge 4.3%, Firefox 7.2%
-text/color-font/mixed-text-rtl                           # resvg 1.3%, Edge 2.6%, Firefox 2.6%
+text/color-font/mixed-text-rtl                           spec=edge,firefox  # rtl text anchored at its right end (resvg overflows it, as in direction/rtl)
 text/color-font/svg                                      # resvg 8.2%, Edge 6.4%, Firefox 6.4%
 text/color-font/writing-mode=tb                          # resvg 3.3%, Edge 3.4%, Firefox 3.1%
-text/font-kerning/arabic-script                          # resvg 1.6%, Edge 1.5%, Firefox 1.5%
+text/font-kerning/arabic-script                          # all three turn kern off; DirectWrite's Arabic shaper applies it regardless (Amiri: +83 units after waw)
 text/font-size/ex-on-the-root-element                    spec=edge,firefox  # ex in font-size: the parent font's x-height
 text/text/em-and-ex-coordinates                          spec=edge,firefox  # ex is the font's x-height (resvg: half an em)
 text/font-size/ex                                        spec=edge,firefox  # (resvg: half an em)
@@ -158,7 +158,7 @@ text/letter-spacing/on-Arabic                            # resvg 1.3%, Edge 1.2%
 text/text-anchor/arabic-with-dx                          # resvg 1.7%, Edge 1.5%, Firefox 1.5%
 text/text-decoration/underline-with-dy-on-arabic         # resvg 3.6%, Edge 3.6%, Firefox 3.2%
 text/text/zalgo                                          # resvg 2.1%, Edge 1.8%, Firefox 1.7%
-text/textLength/arabic                                   # resvg 2.2%, Edge 2.1%, Firefox 1.8%
+text/textLength/arabic                                   # undefined; all three shape each letter alone (isolated forms) and space them; we keep the joins
 text/textPath/arabic-with-dy                             # resvg 1.8%, Edge 1.6%, Firefox 2.0%
 text/textPath/closed-path                                # resvg 2.4%, Edge 2.1%, Firefox 1.2%
 text/textPath/dy-with-tiny-coordinates                   # resvg 1.6%, Edge 6.3%, Firefox 5.4%
@@ -168,7 +168,7 @@ text/textPath/two-paths                                  # resvg 1.5%, Edge 1.2%
 text/textPath/with-baseline-shift-and-rotate             # resvg 1.5%, Edge 7.1%, Firefox 8.6%
 text/textPath/with-filter                                # resvg 1.5%, Edge 6.9%, Firefox 1.0%
 text/textPath/writing-mode=tb                            # resvg 1.8%, Edge 3.3%, Firefox 2.5%
-text/writing-mode/japanese-with-tb                       # resvg 2.3%, Edge 5.9%, Firefox 4.6%
+text/writing-mode/japanese-with-tb                       spec=none  # browsers lack 'Mplus 1p' (installed as 'M PLUS 1p'); renamed, Edge is within 0.5% of ours, resvg's vertical origin 0.9 px higher
 text/writing-mode/tb-with-rotate-and-underline           # resvg 1.4%, Edge 3.7%, Firefox 2.7%
 
 # Structure tests checked against the browsers. Fixed here, all three references agreeing:

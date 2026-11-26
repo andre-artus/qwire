@@ -373,6 +373,8 @@ pub const Fonts = struct {
             const f = try self.family(name, weight, style) orelse continue;
             if (f.has(cp)) return f;
         }
+        // Then the default family, as browsers do before the system's fallback.
+        if (try self.family(self.options.default_family, weight, style)) |f| if (f.has(cp)) return f;
         var wlocale: ?[:0]u16 = null;
         defer if (wlocale) |w| self.gpa.free(w);
         if (locale) |l| if (l.len > 0) {
@@ -461,7 +463,89 @@ pub const Shaped = struct {
 
 /// Shapes `text` in one face with DirectWrite (script itemization, kerning, ligatures, mark
 /// positioning). Results are allocated in `arena`.
+///
+/// Combining marks are put in canonical order first (Unicode §3.11, stable by combining
+/// class), as HarfBuzz does and DirectWrite doesn't: a mark written after a class-233 double
+/// diacritic but belonging below the base stacks below it as in browsers. `clusters` stay
+/// indexed by the caller's code units.
 pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: []const u16, size: f32, options: ShapeOptions) (dw.Error || error{OutOfMemory})!Shaped {
+    var i: usize = 0;
+    var reordered: ?[]u16 = null;
+    var moved: []u32 = &.{}; // moved[new position] = original position
+    while (i < text.len) {
+        if (combiningClass(text[i]) == 0) {
+            i += 1;
+            continue;
+        }
+        var e = i + 1;
+        while (e < text.len and combiningClass(text[e]) != 0) e += 1;
+        if (e - i > 1 and !inOrder(text[i..e])) {
+            if (reordered == null) {
+                reordered = try arena.dupe(u16, text);
+                moved = try arena.alloc(u32, text.len);
+                for (moved, 0..) |*m, k| m.* = @intCast(k);
+            }
+            // Insertion sort: sequences are short, and it's stable.
+            const t = reordered.?[i..e];
+            const m = moved[i..e];
+            for (1..t.len) |a| {
+                var k = a;
+                while (k > 0 and combiningClass(t[k - 1]) > combiningClass(t[k])) : (k -= 1) {
+                    std.mem.swap(u16, &t[k - 1], &t[k]);
+                    std.mem.swap(u32, &m[k - 1], &m[k]);
+                }
+            }
+        }
+        i = e;
+    }
+    const units = reordered orelse return shapeOrdered(fonts, arena, face, text, size, options);
+    var out = try shapeOrdered(fonts, arena, face, units, size, options);
+    const clusters = try arena.alloc(u32, text.len);
+    for (moved, 0..) |orig, k| clusters[orig] = out.clusters[k];
+    out.clusters = clusters;
+    return out;
+}
+
+fn inOrder(marks: []const u16) bool {
+    for (marks[1..], 0..) |c, k| if (combiningClass(marks[k]) > combiningClass(c)) return false;
+    return true;
+}
+
+/// Canonical combining class (UnicodeData.txt) for the general-purpose combining blocks:
+/// diacritical marks (U+0300, U+1AB0, U+1DC0), marks for symbols (U+20D0) and half marks
+/// (U+FE20). Other scripts' marks are left in order (0) for DirectWrite's script shapers.
+fn combiningClass(c: u16) u8 {
+    return switch (c) {
+        0x0300...0x0314, 0x033D...0x0344, 0x0346, 0x034A...0x034C, 0x0350...0x0352, 0x0357, 0x035B, 0x0363...0x036F => 230,
+        0x0315, 0x031A, 0x0358 => 232,
+        0x0316...0x0319, 0x031C...0x0320, 0x0323...0x0326, 0x0329...0x0333, 0x0339...0x033C, 0x0347...0x0349, 0x034D, 0x034E, 0x0353...0x0356, 0x0359, 0x035A => 220,
+        0x031B => 216,
+        0x0321, 0x0322, 0x0327, 0x0328 => 202,
+        0x0334...0x0338 => 1,
+        0x0345 => 240,
+        0x035C, 0x035F, 0x0362 => 233,
+        0x035D, 0x035E, 0x0360, 0x0361 => 234,
+        0x1AB0...0x1AB4, 0x1ABB, 0x1ABC, 0x1AC1, 0x1AC2, 0x1AC5...0x1AC9, 0x1ACB...0x1ACE => 230,
+        0x1AB5...0x1ABA, 0x1ABD, 0x1ABF, 0x1AC0, 0x1AC3, 0x1AC4, 0x1ACA => 220,
+        0x1DC0, 0x1DC1, 0x1DC3...0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1...0x1DF5, 0x1DFB, 0x1DFE => 230,
+        0x1DC2, 0x1DCA, 0x1DCF, 0x1DF9, 0x1DFD, 0x1DFF => 220,
+        0x1DCD => 234,
+        0x1DCE => 214,
+        0x1DD0 => 202,
+        0x1DF6 => 232,
+        0x1DF7, 0x1DF8 => 228,
+        0x1DFA => 218,
+        0x1DFC => 233,
+        0x20D0, 0x20D1, 0x20D4...0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7, 0x20E9, 0x20F0 => 230,
+        0x20D2, 0x20D3, 0x20D8...0x20DA, 0x20E5, 0x20E6, 0x20EA, 0x20EB => 1,
+        0x20E8, 0x20EC...0x20EF => 220,
+        0xFE20...0xFE26, 0xFE2E, 0xFE2F => 230,
+        0xFE27...0xFE2D => 220,
+        else => 0,
+    };
+}
+
+fn shapeOrdered(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: []const u16, size: f32, options: ShapeOptions) (dw.Error || error{OutOfMemory})!Shaped {
     var out: Shaped = .{ .glyphs = &.{}, .advances = &.{}, .offsets = &.{}, .clusters = try arena.alloc(u32, text.len) };
     if (text.len == 0) return out;
 
@@ -761,4 +845,20 @@ test "glyph outline" {
     const bounds = (draw.Path{ .verbs = b.verbs.items, .points = b.points.items }).bounds().?;
     try std.testing.expect(bounds.y < 0); // above the baseline
     try std.testing.expect(bounds.h > 10);
+}
+
+test "combining marks are shaped in canonical order" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fonts = try Fonts.init(gpa, .{});
+    defer fonts.deinit();
+    const f = (try fonts.family("Segoe UI", 400, .normal)).?;
+    // o, double rightwards arrow below (class 233), acute accent below (220): the arrow
+    // shapes as if written last, so both orders give the same glyphs.
+    const written = try shape(&fonts, arena.allocator(), f, win.L("o\u{362}\u{317}"), 100, .{});
+    const canonical = try shape(&fonts, arena.allocator(), f, win.L("o\u{317}\u{362}"), 100, .{});
+    try std.testing.expectEqualSlices(u16, canonical.glyphs, written.glyphs);
+    try std.testing.expectEqual(3, written.clusters.len);
+    try std.testing.expectEqual(written.clusters[0], written.clusters[2]); // one cluster
 }
