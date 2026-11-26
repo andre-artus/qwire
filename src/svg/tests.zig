@@ -379,10 +379,11 @@ test "text is shaped: kerning narrows the line, font-kerning: none turns it off"
     var f = try Fixture.init();
     defer f.deinit();
     // The same kerned string twice, end-anchored at x=190: the kerned line starts further right.
+    // (font-kerning is CSS only: as an attribute it's ignored, as browsers ignore it.)
     var p = try f.render(
         \\<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>
         \\<text x='190' y='25' font-family='Cambria' font-size='24' text-anchor='end'>AVAVAVAVAV</text>
-        \\<text x='190' y='55' font-family='Cambria' font-size='24' text-anchor='end' font-kerning='none'>AVAVAVAVAV</text>
+        \\<text x='190' y='55' font-family='Cambria' font-size='24' text-anchor='end' style='font-kerning: none'>AVAVAVAVAV</text>
         \\</svg>
     , .{});
     defer p.deinit(testing.allocator);

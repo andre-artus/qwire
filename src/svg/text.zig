@@ -576,7 +576,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             } else try units.append(b.scratch, @intCast(ch.cp));
         }
         const st = run[0].style;
-        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning, .locale = st.lang, .rtl = run[0].level & 1 == 1, .sideways = run[0].upright });
+        const shaped = try font.shape(b.fonts, b.scratch, run[0].face, units.items, st.font_size, .{ .ligatures = st.letter_spacing == 0, .kerning = st.kerning or run[0].level & 1 == 1, .locale = st.lang, .rtl = run[0].level & 1 == 1, .sideways = run[0].upright, .small_caps = st.small_caps });
         const base: u32 = @intCast(glyphs.items.len);
         try glyphs.appendSlice(b.scratch, shaped.glyphs);
         try advances.appendSlice(b.scratch, shaped.advances);
@@ -671,6 +671,8 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             y = v;
         };
         const chunk = chars[i..e];
+        // The anchor point: the chunk's start position, moved by its first dx.
+        const anchor = x + chunk[0].dx;
         try visualOrder(b.scratch, chunk, &order);
         for (order.items, 0..) |k, v| {
             const ch = &chunk[k];
@@ -684,11 +686,7 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
             if (ch.gn > 0) x += ch.advance + ch.style.letter_spacing + ch.extra;
             if (ch.cp == ' ') x += ch.style.word_spacing;
         }
-        // Its length for text-anchor: from the first glyph's start to the last one's end, in
-        // visual order (negative dx can make that less than its extent).
-        const v0 = chunk[order.items[0]];
-        const v1 = chunk[order.items[order.items.len - 1]];
-        prev_end = finishChunk(chunk, paths, @max(v1.px + v1.advance - v0.px, 0));
+        prev_end = finishChunk(chunk, paths, anchor);
         // Path text comes out in user space: back into the turned frame for vertical text.
         if (vertical and chunk[0].path != null) {
             for (chunk) |*ch| {
@@ -718,13 +716,25 @@ fn layout(b: *Builder, el: u32, s: *const Style) build_mod.Error!Layout {
 
 /// Applies text-anchor to a chunk (the anchor of its first character) and, for a chunk on a
 /// textPath, maps it onto the path. Returns where path text ended (for text after it).
-fn finishChunk(chunk: []Char, paths: []TextPath, width: f32) ?draw.Point {
+fn finishChunk(chunk: []Char, paths: []TextPath, anchor: f32) ?draw.Point {
     if (chunk.len == 0) return null;
     const first = chunk[0];
+    // SVG 2 §11.10.1: the rendered text's start, middle or end goes on the anchor point (its
+    // extent, as browsers measure it: dx can pull a later glyph before the first).
+    var lo: f32 = std.math.inf(f32);
+    var hi: f32 = -std.math.inf(f32);
+    for (chunk) |ch| if (ch.gn > 0) {
+        lo = @min(lo, ch.px);
+        hi = @max(hi, ch.px + ch.advance);
+    };
+    if (!(hi >= lo)) {
+        lo = anchor;
+        hi = anchor;
+    }
     const shift: f32 = switch (first.style.text_anchor) {
-        .start => if (first.style.rtl) -width else 0,
-        .middle => -width / 2,
-        .end => if (first.style.rtl) 0 else -width,
+        .start => anchor - (if (first.style.rtl) hi else lo),
+        .middle => anchor - (lo + hi) / 2,
+        .end => anchor - (if (first.style.rtl) lo else hi),
     };
     for (chunk) |*ch| ch.px += shift;
     const pi = first.path orelse return null;
@@ -752,15 +762,17 @@ fn finishChunk(chunk: []Char, paths: []TextPath, width: f32) ?draw.Point {
 
 /// Whether `c` can be shaped in the same run as the run starting at `start`.
 fn sameRun(start: Char, c: Char) bool {
-    // Shaping runs break only where shaping's inputs change. Positions (x, y, dx, dy, rotate)
-    // apply to the shaped result, as browsers do, so "Te" keeps its kerning under dx.
+    // (font-kerning: none leaves right-to-left runs kerned: in Arabic and Hebrew fonts `kern`
+    // does part of the joining, and browsers keep it.)
+    // Shaping runs break where shaping's inputs change, and at chunks (an absolute x or y:
+    // browsers don't kern across them). Relative positions (dx, dy, rotate) apply to the
+    // shaped result, as browsers do, so "Te" keeps its kerning under dx.
     if (c.face != start.face or c.level != start.level or c.upright != start.upright) return false;
-    // Right-to-left text is reordered within its chunk, so its runs stay inside one.
-    if (c.level & 1 == 1 and c.chunk != start.chunk) return false;
+    if (c.chunk != start.chunk) return false;
     const a = start.style;
     const b = c.style;
     return a.font_size == b.font_size and (a.letter_spacing == 0) == (b.letter_spacing == 0) and
-        a.kerning == b.kerning and std.mem.eql(u8, a.lang, b.lang);
+        a.kerning == b.kerning and a.small_caps == b.small_caps and std.mem.eql(u8, a.lang, b.lang);
 }
 
 /// Resolves the bidi levels of a chunk (one paragraph). Skipped (all 0) for left-to-right

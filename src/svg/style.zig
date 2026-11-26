@@ -162,6 +162,8 @@ pub const Style = struct {
     /// text-rendering: geometricPrecision (outline glyphs) or optimizeLegibility/Speed
     /// (hinted); auto leaves it to the host (BuildOptions.outline_text).
     text_rendering: TextRendering = .auto,
+    /// font-variant: small-caps.
+    small_caps: bool = false,
     /// font-variation-settings: axis tags and values for variable fonts.
     font_variations: []const FontVariation = &.{},
     /// color-interpolation-filters: linearRGB (initial) or sRGB.
@@ -594,7 +596,14 @@ pub const Styler = struct {
                 const v = ident orelse return false;
                 s.text_rendering = if (std.mem.eql(u8, v, "auto")) .auto else if (std.mem.eql(u8, v, "geometricPrecision")) .outline else if (std.mem.eql(u8, v, "optimizeLegibility") or std.mem.eql(u8, v, "optimizeSpeed")) .hinted else return false;
             },
-            .font_variant => {},
+            .font_variant => {
+                const v = ident orelse return false;
+                if (std.mem.eql(u8, v, "small-caps")) {
+                    s.small_caps = true;
+                } else if (std.mem.eql(u8, v, "normal")) {
+                    s.small_caps = false;
+                } else return false;
+            },
         }
         return true;
     }
@@ -626,6 +635,7 @@ pub const Styler = struct {
         const toks = css.parser.trimWs(t);
         var style: font.Style = .normal;
         var weight: u16 = 400;
+        var small_caps = false;
         while (i < toks.len) : (i += 1) {
             const x = toks[i];
             if (x.kind == .whitespace) continue;
@@ -634,7 +644,11 @@ pub const Styler = struct {
                     style = fs;
                     continue;
                 }
-                if (x.isIdent("normal") or x.isIdent("small-caps")) continue;
+                if (x.isIdent("normal")) continue;
+                if (x.isIdent("small-caps")) {
+                    small_caps = true;
+                    continue;
+                }
                 if (fontWeight(toks[i .. i + 1], parent.font_weight)) |w| {
                     weight = w;
                     continue;
@@ -660,6 +674,11 @@ pub const Styler = struct {
         const fams = try fontFamilies(self.arena, toks[i..]) orelse return false;
         s.font_style = style;
         s.font_weight = weight;
+        s.small_caps = small_caps;
+        // A shorthand resets its other subproperties too (CSS Fonts 4 §2.8).
+        s.kerning = true;
+        s.font_stretch = 100;
+        s.font_variations = &.{};
         s.font_size = size;
         s.font_family = fams;
         return true;
@@ -695,6 +714,7 @@ fn styleField(comptime p: Property) []const u8 {
         .text_decoration => "text_decoration",
         .font_variation_settings => "font_variations",
         .font_stretch => "font_stretch",
+        .font_variant => "small_caps",
         .text_rendering => "text_rendering",
         .mix_blend_mode => "blend_mode",
         .isolation => "isolate",
@@ -842,9 +862,12 @@ fn fontStyle(t: []const Token) ?font.Style {
     return null;
 }
 
+/// letter-spacing, word-spacing: normal, a length, or (CSS Text 4) a percentage of the font
+/// size.
 fn spacing(t: []const Token, font_size: f32) ?f32 {
     if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "normal")) 0 else null;
     const l = css.values.parseLength(t) orelse return null;
+    if (l.unit == .percent) return l.value / 100 * font_size;
     return absoluteLength(l, font_size, 16);
 }
 

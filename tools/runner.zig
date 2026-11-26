@@ -510,7 +510,8 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
         var other: ?draw.Pixmap = null;
         defer if (other) |*o| o.deinit(env.gpa);
         if (ref_px.width != pix.width or ref_px.height != pix.height or (is_edge and t.suite == .resvg)) {
-            other = svg.renderToPixels(env.gpa, if (t.suite == .resvg) env.resvg_ctx else env.ctx, env.renderer, &doc, .{
+            // Browsers use installed fonts (and their own generic families): so do we for them.
+            other = svg.renderToPixels(env.gpa, if (t.suite == .resvg and !is_edge) env.resvg_ctx else env.ctx, env.renderer, &doc, .{
                 .theme = .{ .color_scheme = if (t.dark) .dark else .light },
                 .width = ref_px.width,
                 .height = ref_px.height,

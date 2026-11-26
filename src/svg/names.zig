@@ -192,7 +192,8 @@ pub const Property = enum(u8) {
     pub fn isPresentationAttribute(p: Property) bool {
         return switch (p) {
             // CSS Compositing: mix-blend-mode and isolation have no presentation attributes.
-            .font, .marker, .transform, .white_space, .mix_blend_mode, .isolation => false,
+            // Nor font-kerning and font-variation-settings (not in SVG 2's list).
+            .font, .marker, .transform, .white_space, .mix_blend_mode, .isolation, .font_kerning, .font_variation_settings => false,
             else => true,
         };
     }

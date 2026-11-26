@@ -197,7 +197,16 @@ pub const Fonts = struct {
         const fam = (if (self.private) |p| try p.findFamily(w) else null) orelse
             try self.collection.findFamily(w) orelse return null;
         defer win.release(fam);
-        const font = try fam.firstMatchingFont(weight, dw.FONT_STRETCH_NORMAL, styleValue(style));
+        var font = try fam.firstMatchingFont(weight, dw.FONT_STRETCH_NORMAL, styleValue(style));
+        // CSS font matching: oblique tries oblique faces, then italic ones, and only then a
+        // synthesised slant (DirectWrite synthesises before taking an italic face).
+        if (style == .oblique and font.simulations() & 2 != 0) {
+            const italic = try fam.firstMatchingFont(weight, dw.FONT_STRETCH_NORMAL, dw.FONT_STYLE_ITALIC);
+            if (italic.style() == dw.FONT_STYLE_ITALIC and italic.simulations() & 2 == 0) {
+                win.release(font);
+                font = italic;
+            } else win.release(italic);
+        }
         return try self.makeFace(font);
     }
 
@@ -273,10 +282,26 @@ pub const Fonts = struct {
         if (n > 32) return base;
         try dw.check(f5.vtbl.GetFontAxisValues(f5, &list, n));
         var len: usize = n;
-        var simulations = base.font.simulations();
+        // (The face's, not the font's: for variable fonts DirectWrite keeps a synthesised
+        // slant on the face only.)
+        var simulations = base.face.vtbl.GetSimulations(base.face);
+        // The axes the font really varies (DirectWrite lists registered axes it lacks too).
+        var variable: [32]u32 = undefined;
+        var nv: usize = 0;
+        const rn = res.?.vtbl.GetFontAxisCount(res.?);
+        if (rn <= 32) {
+            var defaults: [32]Axis = undefined;
+            if (win.base.succeeded(res.?.vtbl.GetDefaultFontAxisValues(res.?, &defaults, rn))) {
+                for (0..rn) |k| if (res.?.vtbl.GetFontAxisAttributes(res.?, @intCast(k)) & 1 != 0) {
+                    variable[nv] = defaults[k].tag;
+                    nv += 1;
+                };
+            }
+        }
         // The automatic axes, where the font has them; a real axis replaces DirectWrite's
         // synthetic bold or oblique.
         for (list[0..len]) |*cur| {
+            if (std.mem.indexOfScalar(u32, variable[0..nv], cur.tag) == null) continue;
             if (cur.tag == tag("wght")) {
                 cur.value = auto.weight;
                 simulations &= ~@as(u32, 1);
@@ -421,6 +446,8 @@ pub const ShapeOptions = struct {
     rtl: bool = false,
     /// Upright glyphs in vertical text: vertical advances and forms (the `vert` feature).
     sideways: bool = false,
+    /// font-variant: small-caps (the font's `smcp` feature).
+    small_caps: bool = false,
 };
 
 /// Shaped text: glyphs with their advances and offsets (DIPs at the given size), and for each
@@ -452,7 +479,7 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
     // lists the defaults too, with only the requested ones switched off.
     var feature_list: [12]dw.FontFeature = undefined;
     var nf: u32 = 0;
-    if (!options.kerning or !options.ligatures) {
+    if (!options.kerning or !options.ligatures or options.small_caps) {
         const lig: u32 = @intFromBool(options.ligatures);
         const features = [_]struct { tag: u32, on: u32 }{
             .{ .tag = dw.featureTag("ccmp"), .on = 1 },   .{ .tag = dw.featureTag("locl"), .on = 1 },
@@ -463,6 +490,10 @@ pub fn shape(fonts: *Fonts, arena: std.mem.Allocator, face: *const Face, text: [
         };
         for (features) |f| {
             feature_list[nf] = .{ .tag = f.tag, .parameter = f.on };
+            nf += 1;
+        }
+        if (options.small_caps) {
+            feature_list[nf] = .{ .tag = dw.featureTag("smcp"), .parameter = 1 };
             nf += 1;
         }
     }

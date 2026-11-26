@@ -247,7 +247,9 @@ pub const Font = extern struct {
 pub const FontFace = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
-        _p3: [5]Pad, // 3 GetType, 4 GetFiles, 5 GetIndex, 6 GetSimulations, 7 IsSymbolFont
+        _p3: [3]Pad, // 3 GetType, 4 GetFiles, 5 GetIndex
+        GetSimulations: *const fn (Self) callconv(.winapi) u32, // 6
+        _p7: Pad, // 7 IsSymbolFont
         GetMetrics: *const fn (Self, *FontMetrics) callconv(.winapi) void, // 8
         GetGlyphCount: *const fn (Self) callconv(.winapi) u16, // 9
         GetDesignGlyphMetrics: *const fn (Self, [*]const u16, u32, [*]GlyphMetrics, BOOL) callconv(.winapi) HRESULT, // 10
@@ -329,7 +331,13 @@ pub const FontFace5 = extern struct {
 pub const FontResource = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
-        _p3: [10]Pad, // 3 GetFontFile .. 12 HasVariations
+        _p3: [2]Pad, // 3 GetFontFile, 4 GetFontFaceIndex
+        GetFontAxisCount: *const fn (Self) callconv(.winapi) u32, // 5
+        GetDefaultFontAxisValues: *const fn (Self, [*]FontAxisValue, u32) callconv(.winapi) HRESULT, // 6
+        _p7: Pad, // 7 GetFontAxisRanges
+        /// DWRITE_FONT_AXIS_ATTRIBUTES: 1 = variable, 2 = hidden.
+        GetFontAxisAttributes: *const fn (Self, u32) callconv(.winapi) u32, // 8
+        _p9: [4]Pad, // 9 GetAxisNames .. 12 HasVariations
         CreateFontFace: *const fn (Self, u32, [*]const FontAxisValue, u32, *?*FontFace5) callconv(.winapi) HRESULT, // 13
     },
 };
