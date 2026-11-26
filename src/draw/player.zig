@@ -158,12 +158,25 @@ const State = struct {
     solid_brush: ?*d2d.Brush = null,
     solid_color: dr.Color = .{ .r = -1, .g = -1, .b = -1, .a = -1 },
     solid_opacity: f32 = -1,
+    /// Whether `dc` currently has outline text rendering params active (avoids redundant
+    /// SetTextRenderingParams calls, which force Direct2D to rebuild text state per call).
+    outline_active: bool = false,
+    params_dirty: bool = false,
 
     fn fork(s: *const State) State {
         var sub = s.*;
         sub.solid_brush = null;
         sub.solid_opacity = -1;
+        sub.outline_active = false;
+        sub.params_dirty = false;
         return sub;
+    }
+
+    fn setOutline(s: *State, outline: bool) void {
+        if (outline == s.outline_active) return;
+        s.outline_active = outline;
+        s.params_dirty = true;
+        s.dc.setTextRenderingParams(s.shared.textParams(outline));
     }
 
     fn releaseSolidBrush(s: *State) void {
@@ -503,21 +516,22 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
     const saved_transform = dc.getTransform();
     const saved_text_aa = dc.textAntialiasMode();
     const saved_params = dc.textRenderingParams();
-    defer {
-        dc.setTransform(saved_transform);
-        dc.setTextAntialiasMode(saved_text_aa);
-        dc.setTextRenderingParams(saved_params);
-        if (saved_params) |p| win.release(p);
-    }
+    defer if (saved_params) |p| win.release(p);
+
     // ClearType is wrong for transformed or composited text.
-    dc.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if (saved_text_aa != d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE) dc.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
     var aux: Aux = .{};
     defer aux.deinit();
     var shared: Shared = .{ .saved_params = saved_params };
     defer shared.deinit();
     var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .shared = &shared };
-    defer s.releaseSolidBrush();
+    defer {
+        s.releaseSolidBrush();
+        dc.setTransform(saved_transform);
+        if (saved_text_aa != d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE) dc.setTextAntialiasMode(saved_text_aa);
+        if (s.params_dirty) dc.setTextRenderingParams(saved_params);
+    }
     try playRange(&s, 0, d.commands.items.len, &aux, 0);
 }
 
@@ -606,8 +620,12 @@ fn recordOver(s: *State, rec: *d2d.DeviceContext, under: ?*d2d.Image, from: usiz
         rec.drawImage(img);
     }
     var sub = s.fork();
-    defer sub.releaseSolidBrush();
+    defer {
+        if (sub.params_dirty) rec.setTextRenderingParams(s.shared.saved_params);
+        sub.releaseSolidBrush();
+    }
     sub.dc = rec;
+    if (s.shared.saved_params) |p| rec.setTextRenderingParams(p);
     const recorded = playRange(&sub, from, to, aux, level + 1);
     rec.endDraw() catch {};
     rec.setTarget(null);
@@ -893,7 +911,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
         .glyphs => |gl| {
             const run = d.runs.items[gl.run];
             s.setTransform(gl.transform);
-            dc.setTextRenderingParams(s.shared.textParams(gl.outline));
+            s.setOutline(gl.outline);
             const glyph_run: d2d.GlyphRun = .{
                 .font_face = d.faces.items[run.face],
                 .font_em_size = run.em_size,
