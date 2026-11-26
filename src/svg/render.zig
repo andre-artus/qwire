@@ -73,6 +73,7 @@ pub fn build(doc: *const Document, gpa: std.mem.Allocator, fonts: *font.Fonts, w
         .outline_text = options.outline_text,
     };
     defer b.pb.deinit(gpa);
+    styler.font_unit = .{ .ctx = &b, .measure = Builder.fontUnit };
     const initial = styler.initial();
     try b.renderRoot(doc.root, &initial, .identity);
     return d;
@@ -165,7 +166,8 @@ pub const Builder = struct {
     pub const Axis = enum { x, y, other };
 
     pub fn length(b: *const Builder, l: Length, axis: Axis, s: *const Style) f32 {
-        if (style_mod.absoluteLength(l, s.font_size, 16)) |v| return v;
+        // ch and ex from the font itself (CSS Values 4): the advance of "0", the x-height.
+        if (b.styler.fontLength(l, s)) |v| return v;
         const vw = b.viewport[0];
         const vh = b.viewport[1];
         return switch (l.unit) {
@@ -180,6 +182,18 @@ pub const Builder = struct {
             .vmax => l.value / 100 * @max(b.initial_viewport[0], b.initial_viewport[1]),
             else => l.value,
         };
+    }
+
+    /// 1ch (the advance of "0") or 1ex (the x-height) in the style's first available font;
+    /// null if there's no font to measure.
+    fn fontUnit(ctx: *const anyopaque, ch: bool, s: *const Style) ?f32 {
+        const b: *const Builder = @ptrCast(@alignCast(ctx));
+        const face = b.fonts.match(s.font_family, s.font_weight, s.font_style, null, .unknown) catch return null;
+        if (!ch) return @as(f32, @floatFromInt(face.metrics.x_height)) * face.scale(s.font_size);
+        var gid: [1]u16 = undefined;
+        var adv: [1]f32 = undefined;
+        font.glyphs(face, &.{'0'}, s.font_size, &gid, &adv) catch return null;
+        return if (gid[0] != 0) adv[0] else null;
     }
 
     /// A length attribute, or `default` if absent or invalid (invalid is reported).
@@ -227,6 +241,7 @@ pub const Builder = struct {
     fn renderRoot(b: *Builder, root: u32, initial: *const Style, outer: Matrix) Error!void {
         if (!b.passesConditions(root)) return;
         const s = try b.styler.compute(root, initial);
+        b.styler.root_font_size = s.font_size;
         if (!s.display) return;
         // A width or height of zero disables rendering (negative ones are errors, ignored).
         for ([_][]const u8{ "width", "height" }) |name| {

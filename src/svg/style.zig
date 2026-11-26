@@ -253,6 +253,21 @@ pub const Styler = struct {
     /// Styles in the original tree (for gradients, clip paths, markers), memoised.
     original: []?*const Style,
     viewport: [2]f32,
+    /// The root element's font size (rem), known once the root is computed.
+    root_font_size: f32 = 16,
+    /// Measures 1ch or 1ex in a style's font; without it they're half an em.
+    font_unit: ?FontUnit = null,
+
+    pub const FontUnit = struct {
+        ctx: *const anyopaque,
+        measure: *const fn (ctx: *const anyopaque, ch: bool, s: *const Style) ?f32,
+    };
+
+    /// A font-relative or absolute length (CSS Values 4 §6): em, ex and ch in `s`'s font.
+    pub fn fontLength(self: *const Styler, l: Length, s: *const Style) ?f32 {
+        if (l.unit == .ch or l.unit == .ex) if (self.font_unit) |fu| if (fu.measure(fu.ctx, l.unit == .ch, s)) |u| return l.value * u;
+        return absoluteLength(l, s.font_size, self.root_font_size);
+    }
 
     pub fn init(doc: *const Document, gpa: std.mem.Allocator, arena: std.mem.Allocator, theme: Theme, viewport: [2]f32, diags: ?*diag.Diagnostics) !Styler {
         const declared = try arena.alloc(?Declared, doc.count());
@@ -381,7 +396,7 @@ pub const Styler = struct {
         };
 
         // Properties other values depend on go first.
-        const first = [_]Property{ .color_scheme, .font, .font_size, .color };
+        const first = [_]Property{ .color_scheme, .font, .font_size, .font_family, .font_weight, .font_style, .color };
         for (first) |p| if (win[@backingInt(p)]) |src| try self.apply(&s, parent, p, src);
         // Used colour scheme (CSS Color Adjust §2.1).
         s.scheme = if (s.scheme_dark and (self.theme.color_scheme == .dark or !s.scheme_light)) .dark else .light;
@@ -499,7 +514,7 @@ pub const Styler = struct {
                 s.overflow = if (std.mem.eql(u8, v, "visible") or std.mem.eql(u8, v, "auto")) .visible else if (std.mem.eql(u8, v, "hidden") or std.mem.eql(u8, v, "scroll") or std.mem.eql(u8, v, "clip")) .hidden else return false;
             },
             .font_family => s.font_family = try fontFamilies(self.arena, t) orelse return false,
-            .font_size => s.font_size = fontSize(t, parent.font_size) orelse return false,
+            .font_size => s.font_size = fontSize(self, t, parent) orelse return false,
             .font_weight => s.font_weight = fontWeight(t, parent.font_weight) orelse return false,
             .font_style => s.font_style = fontStyle(t) orelse return false,
             .font => return self.fontShorthand(s, parent, t),
@@ -507,8 +522,8 @@ pub const Styler = struct {
                 const v = ident orelse return false;
                 s.text_anchor = std.meta.stringToEnum(@TypeOf(s.text_anchor), v) orelse return false;
             },
-            .letter_spacing => s.letter_spacing = spacing(t, s.font_size) orelse return false,
-            .word_spacing => s.word_spacing = spacing(t, s.font_size) orelse return false,
+            .letter_spacing => s.letter_spacing = spacing(self, t, s) orelse return false,
+            .word_spacing => s.word_spacing = spacing(self, t, s) orelse return false,
             .paint_order => s.paint_order = paintOrder(t) orelse return false,
             .marker_start => s.marker_start = markerRef(t) orelse return false,
             .marker_mid => s.marker_mid = markerRef(t) orelse return false,
@@ -660,7 +675,7 @@ pub const Styler = struct {
                     weight = w;
                     continue;
                 }
-                if (fontSize(toks[i .. i + 1], parent.font_size) == null) return false;
+                if (fontSize(self, toks[i .. i + 1], parent) == null) return false;
             }
             if (x.kind == .number and x.number >= 1 and x.number <= 1000) {
                 weight = @intFromFloat(x.number);
@@ -669,7 +684,7 @@ pub const Styler = struct {
             break;
         }
         if (i >= toks.len) return false;
-        const size = fontSize(toks[i .. i + 1], parent.font_size) orelse return false;
+        const size = fontSize(self, toks[i .. i + 1], parent) orelse return false;
         i += 1;
         // Skip /line-height.
         while (i < toks.len and toks[i].kind == .whitespace) i += 1;
@@ -811,7 +826,9 @@ fn fontFamilies(arena: std.mem.Allocator, t: []const Token) !?[]const []const u8
 }
 
 /// Computed font-size in px.
-fn fontSize(t: []const Token, parent: f32) ?f32 {
+/// font-size: relative units refer to the parent's font (CSS Fonts 4 §2.5).
+fn fontSize(self: *const Styler, t: []const Token, parent_style: *const Style) ?f32 {
+    const parent = parent_style.font_size;
     if (css.values.parseIdent(t)) |v| {
         const map = std.StaticStringMap(f32).initComptime(.{
             .{ "xx-small", 9 }, .{ "x-small", 10 },  .{ "small", 13 },     .{ "medium", 16 }, .{ "large", 18 },
@@ -824,7 +841,7 @@ fn fontSize(t: []const Token, parent: f32) ?f32 {
     }
     const l = css.values.parseLength(t) orelse return null;
     if (l.value < 0) return null;
-    return absoluteLength(l, parent, 16) orelse switch (l.unit) {
+    return self.fontLength(l, parent_style) orelse switch (l.unit) {
         .percent => parent * l.value / 100,
         else => null,
     };
@@ -872,11 +889,12 @@ fn fontStyle(t: []const Token) ?font.Style {
 
 /// letter-spacing, word-spacing: normal, a length, or (CSS Text 4) a percentage of the font
 /// size.
-fn spacing(t: []const Token, font_size: f32) ?f32 {
+fn spacing(self: *const Styler, t: []const Token, s: *const Style) ?f32 {
+    const font_size = s.font_size;
     if (css.values.parseIdent(t)) |v| return if (std.mem.eql(u8, v, "normal")) 0 else null;
     const l = css.values.parseLength(t) orelse return null;
     if (l.unit == .percent) return l.value / 100 * font_size;
-    return absoluteLength(l, font_size, 16);
+    return self.fontLength(l, s);
 }
 
 /// font-stretch: a keyword or a percentage.

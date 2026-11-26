@@ -149,7 +149,10 @@ text/color-font/mixed-text-rtl                           # resvg 1.3%, Edge 2.6%
 text/color-font/svg                                      # resvg 8.2%, Edge 6.4%, Firefox 6.4%
 text/color-font/writing-mode=tb                          # resvg 3.3%, Edge 3.4%, Firefox 3.1%
 text/font-kerning/arabic-script                          # resvg 1.6%, Edge 1.5%, Firefox 1.5%
-text/font-size/ex-on-the-root-element                    # resvg 2.4%, Edge 2.2%, Firefox 2.2%
+text/font-size/ex-on-the-root-element                    spec=edge,firefox  # ex in font-size: the parent font's x-height
+text/text/em-and-ex-coordinates                          spec=edge,firefox  # ex is the font's x-height (resvg: half an em)
+text/font-size/ex                                        spec=edge,firefox  # (resvg: half an em)
+text/font-size/ex-nested-and-mixed                       spec=edge,firefox
 text/letter-spacing/mixed-scripts                        # resvg 1.9%, Edge 1.7%, Firefox 1.6%
 text/letter-spacing/on-Arabic                            # resvg 1.3%, Edge 1.2%, Firefox 1.2%
 text/text-anchor/arabic-with-dx                          # resvg 1.7%, Edge 1.5%, Firefox 1.5%
@@ -216,3 +219,11 @@ paint-servers/pattern/patternUnits=objectBoundingBox-with-percent  spec=edge,fir
 paint-servers/pattern/patternUnits=userSpaceOnUse-with-percent spec=edge,firefox
 paint-servers/pattern/with-x-and-y                             spec=edge,firefox
 paint-servers/pattern/recursive-on-child                       # Firefox agrees with us; Edge 1.2%, resvg 1.9%
+
+# Shapes: CSS units, checked against the browsers. resvg differs; both browsers agree with us:
+shapes/rect/q-values                                     spec=edge,firefox
+shapes/rect/vw-and-vh-values                             spec=edge,firefox
+shapes/rect/vmin-and-vmax-values                         spec=edge,firefox
+shapes/rect/ch-values                                    spec=edge,firefox  # the advance of "0" in the font (resvg: half an em)
+shapes/rect/ex-values                                    spec=edge,firefox  # the font's x-height (resvg: half an em)
+shapes/rect/rem-values                                   spec=edge,firefox  # the root element's font size
