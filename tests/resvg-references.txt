@@ -21,7 +21,7 @@ painting/fill/rgba-0-127-0-50percent                    spec=edge,firefox  # rgb
 text/font-size/named-value                              spec=edge,firefox  # medium is 16 px (resvg: 12 px)
 text/textPath/side=right                                spec=edge,firefox  # SVG 2 reverses the path (resvg ignores side)
 text/unicode-bidi/bidi-override                         spec=edge,firefox  # resvg ignores bidi-override
-text/writing-mode/tb-and-punctuation                     spec=none  # browsers lack 'Mplus 1p' (installed as 'M PLUS 1p'); renamed, Edge is within 0.7% of ours; vertical punctuation forms (resvg: horizontal)
+text/writing-mode/tb-and-punctuation                     spec=edge,firefox  # vertical punctuation forms (resvg: horizontal)
 text/direction/rtl                                      spec=edge,firefox  # rtl text anchored at its right end
 filters/fePointLight/primitiveUnits=objectBoundingBox   spec=edge,firefox  # light positions follow primitiveUnits
 filters/feSpotLight/primitiveUnits=objectBoundingBox    spec=edge,firefox  # light positions follow primitiveUnits
@@ -168,7 +168,7 @@ text/textPath/two-paths                                  # resvg 1.5%, Edge 1.2%
 text/textPath/with-baseline-shift-and-rotate             # resvg 1.5%, Edge 7.1%, Firefox 8.6%
 text/textPath/with-filter                                # resvg 1.5%, Edge 6.9%, Firefox 1.0%
 text/textPath/writing-mode=tb                            # resvg 1.8%, Edge 3.3%, Firefox 2.5%
-text/writing-mode/japanese-with-tb                       spec=none  # browsers lack 'Mplus 1p' (installed as 'M PLUS 1p'); renamed, Edge is within 0.5% of ours, resvg's vertical origin 0.9 px higher
+text/writing-mode/japanese-with-tb                       spec=edge,firefox  # with the suite's font, both browsers match; resvg's vertical origin is 0.9 px higher
 text/writing-mode/tb-with-rotate-and-underline           # resvg 1.4%, Edge 3.7%, Firefox 2.7%
 
 # Structure tests checked against the browsers. Fixed here, all three references agreeing:

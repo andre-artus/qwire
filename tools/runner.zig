@@ -124,6 +124,11 @@ pub const Env = struct {
     /// For the resvg suite: generic families mapped as resvg's test harness maps them, so
     /// renders are comparable with its references.
     resvg_ctx: *svg.Context,
+    /// For the resvg suite against the browsers: the suite's font files found first (the
+    /// browsers get the same files through @font-face), Windows' generic families.
+    browser_ctx: *svg.Context,
+    /// The suite's font files (crates/resvg/tests/fonts), if found.
+    resvg_font_files: []const []const u8 = &.{},
     renderer: *draw.Renderer,
     wic: *win.wic.Factory,
     repo_abs: []const u8,
@@ -510,8 +515,11 @@ fn runOne(env: *Env, t: Test, cfg: Config, status: *std.StringArrayHashMapUnmana
         var other: ?draw.Pixmap = null;
         defer if (other) |*o| o.deinit(env.gpa);
         if (ref_px.width != pix.width or ref_px.height != pix.height or (is_edge and t.suite == .resvg)) {
-            // Browsers use installed fonts (and their own generic families): so do we for them.
-            other = svg.renderToPixels(env.gpa, if (t.suite == .resvg and !is_edge) env.resvg_ctx else env.ctx, env.renderer, &doc, .{
+            // Browsers get the suite's fonts (`qwire refs` serves them as @font-face) and use
+            // their own generic families: so do we for them.
+            const served = env.resvg_font_files.len > 0 and std.mem.indexOf(u8, bytes, "<text") != null and selfContained(bytes);
+            const rctx = if (t.suite == .resvg) (if (!is_edge) env.resvg_ctx else if (served) env.browser_ctx else env.ctx) else env.ctx;
+            other = svg.renderToPixels(env.gpa, rctx, env.renderer, &doc, .{
                 .theme = .{ .color_scheme = if (t.dark) .dark else .light },
                 .width = ref_px.width,
                 .height = ref_px.height,
@@ -580,6 +588,142 @@ fn diagText(a: std.mem.Allocator, d: *const diag.Diagnostics) ![]const u8 {
 }
 
 // ------------------------------------------------------------------ review page
+
+/// Whether an SVG file refers to no other file (only fragments and data: URLs), so a copy
+/// elsewhere renders the same.
+fn selfContained(bytes: []const u8) bool {
+    if (std.mem.indexOf(u8, bytes, "@import") != null) return false;
+    for ([_][]const u8{ "href=\"", "href='", "url(" }) |key| {
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, i, key)) |p| {
+            i = p + key.len;
+            if (key[key.len - 1] == '(') {
+                while (i < bytes.len and (bytes[i] == ' ' or bytes[i] == '"' or bytes[i] == '\'')) i += 1;
+            }
+            const rest = bytes[i..];
+            if (rest.len == 0 or rest[0] == '#' or std.mem.startsWith(u8, rest, "data:")) continue;
+            // An empty reference (href="") points nowhere.
+            if (key[key.len - 1] != '(' and (rest[0] == '"' or rest[0] == '\'')) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `bytes` with an xml-stylesheet processing instruction for `css` after the XML
+/// declaration; null for encodings it can't be spliced into (UTF-16).
+fn withStylesheet(a: std.mem.Allocator, bytes: []const u8, css: []const u8) !?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\xFF\xFE") or std.mem.startsWith(u8, bytes, "\xFE\xFF")) return null;
+    var at: usize = if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) 3 else 0;
+    if (std.mem.startsWith(u8, bytes[at..], "<?xml ")) {
+        const end = std.mem.indexOfPos(u8, bytes, at, "?>") orelse return null;
+        at = end + 2;
+    }
+    return try std.mem.concat(a, u8, &.{ bytes[0..at], "<?xml-stylesheet type=\"text/css\" href=\"", css, "\"?>", bytes[at..] });
+}
+
+/// @font-face rules for the suite's font files: each under its typographic family name
+/// (and its legacy one, where that differs), with its weight (range, if variable) and style.
+fn fontFaces(env: *Env) ![]const u8 {
+    const a = env.arena;
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    for (env.resvg_font_files) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(env.io, path, a, .limited(64 << 20)) catch continue;
+        const info = fontInfo(a, data) orelse continue;
+        const url = try fileUrl(a, env.repo_abs, path);
+        for ([_][]const u8{ info.family, info.legacy_family }, 0..) |fam, k| {
+            if (fam.len == 0 or (k == 1 and std.mem.eql(u8, fam, info.family))) continue;
+            try w.print("@font-face {{ font-family: \"{s}\"; src: url(\"{s}\"); font-style: {s}; ", .{ fam, url, if (info.italic) "italic" else "normal" });
+            if (info.weight_range) |r| {
+                try w.print("font-weight: {d} {d}; }}\n", .{ r[0], r[1] });
+            } else try w.print("font-weight: {d}; }}\n", .{info.weight});
+        }
+    }
+    return aw.written();
+}
+
+const FontInfo = struct {
+    family: []const u8,
+    legacy_family: []const u8,
+    weight: u16,
+    weight_range: ?[2]u16,
+    italic: bool,
+};
+
+/// Family names (name IDs 16 and 1, Windows platform), OS/2 weight and italic bit, and the
+/// wght axis range of a TrueType/OpenType file.
+fn fontInfo(a: std.mem.Allocator, data: []const u8) ?FontInfo {
+    const u16be = struct {
+        fn f(d: []const u8, o: usize) u16 {
+            return if (o + 2 <= d.len) std.mem.readInt(u16, d[o..][0..2], .big) else 0;
+        }
+    }.f;
+    const u32be = struct {
+        fn f(d: []const u8, o: usize) u32 {
+            return if (o + 4 <= d.len) std.mem.readInt(u32, d[o..][0..4], .big) else 0;
+        }
+    }.f;
+    var name_off: usize = 0;
+    var os2_off: usize = 0;
+    var fvar_off: usize = 0;
+    const n = u16be(data, 4);
+    for (0..n) |i| {
+        const rec = 12 + 16 * i;
+        if (rec + 16 > data.len) return null;
+        const tag = data[rec..][0..4];
+        const off = u32be(data, rec + 8);
+        if (std.mem.eql(u8, tag, "name")) name_off = off;
+        if (std.mem.eql(u8, tag, "OS/2")) os2_off = off;
+        if (std.mem.eql(u8, tag, "fvar")) fvar_off = off;
+    }
+    if (name_off == 0) return null;
+    var info: FontInfo = .{ .family = "", .legacy_family = "", .weight = 400, .weight_range = null, .italic = false };
+    var names: [2][]const u8 = .{ "", "" }; // ids 16, 1
+    const count = u16be(data, name_off + 2);
+    const strings = name_off + u16be(data, name_off + 4);
+    for (0..count) |j| {
+        const r = name_off + 6 + 12 * j;
+        if (u16be(data, r) != 3) continue; // Windows
+        const id = u16be(data, r + 6);
+        const slot: usize = if (id == 16) 0 else if (id == 1) 1 else continue;
+        if (names[slot].len > 0) continue;
+        const len = u16be(data, r + 8);
+        const start = strings + u16be(data, r + 10);
+        if (start + len > data.len) continue;
+        // UTF-16BE to ASCII (family names here are ASCII).
+        var buf: [128]u8 = undefined;
+        var k: usize = 0;
+        var p = start;
+        while (p + 1 < start + len and k < buf.len) : (p += 2) {
+            const c = u16be(data, p);
+            buf[k] = if (c < 0x80 and c != '"' and c != '\\') @intCast(c) else '?';
+            k += 1;
+        }
+        names[slot] = a.dupe(u8, buf[0..k]) catch continue;
+    }
+    info.family = if (names[0].len > 0) names[0] else names[1];
+    info.legacy_family = names[1];
+    if (info.family.len == 0) return null;
+    if (os2_off != 0) {
+        info.weight = u16be(data, os2_off + 4);
+        info.italic = u16be(data, os2_off + 62) & 1 != 0;
+    }
+    if (fvar_off != 0) {
+        const axes = fvar_off + u16be(data, fvar_off + 4);
+        const axis_count = u16be(data, fvar_off + 8);
+        const axis_size = u16be(data, fvar_off + 10);
+        for (0..axis_count) |i| {
+            const ax = axes + axis_size * i;
+            if (ax + 20 > data.len) break;
+            if (!std.mem.eql(u8, data[ax..][0..4], "wght")) continue;
+            const lo: u16 = @intCast(u32be(data, ax + 4) >> 16);
+            const hi: u16 = @intCast(u32be(data, ax + 12) >> 16);
+            info.weight_range = .{ lo, hi };
+        }
+    }
+    return info;
+}
 
 fn fileUrl(a: std.mem.Allocator, repo_abs: []const u8, path: []const u8) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(a);
@@ -985,9 +1129,16 @@ pub fn captureReferences(env: *Env, cfg: Config) !u8 {
             \\user_pref("gfx.webrender.compositor", false);
             \\user_pref("layers.acceleration.disabled", true);
             \\user_pref("browser.shell.checkDefaultBrowser", false);
+            \\user_pref("security.fileuri.strict_origin_policy", false);
             \\
         );
     }
+    // The suite's fonts for the browsers: text tests get a copy that links this stylesheet.
+    const fonts_css: ?[]const u8 = if (env.resvg_font_files.len > 0) blk: {
+        try std.Io.Dir.cwd().createDirPath(env.io, "zig-out/edge-wrap");
+        try writeFile(env, "zig-out/edge-wrap/fonts.css", try fontFaces(env));
+        break :blk try fileUrl(a, env.repo_abs, "zig-out/edge-wrap/fonts.css");
+    } else null;
     const have_resvg = if (cfg.resvg_exe) |r| exists(env.io, r) else false;
     if (!have_edge) try env.out.print("Edge not found at {s} (set \"edge\" in tests/local.json)\n", .{edge});
     if (!have_resvg) try env.out.print("resvg not configured (set \"resvg_exe\" in tests/local.json)\n", .{});
@@ -1010,10 +1161,22 @@ pub fn captureReferences(env: *Env, cfg: Config) !u8 {
             const k: u32 = @max(1, (500 + w - 1) / w);
             const wrap_rel = try std.fmt.allocPrint(a, "zig-out/edge-wrap/{s}.html", .{t.id});
             try std.Io.Dir.cwd().createDirPath(env.io, parentDir(wrap_rel));
+            // Text is drawn with the suite's own fonts, as resvg's references and our
+            // comparison render are: a copy of the file links them in (a processing
+            // instruction, so the document tree is the same). Files that refer to others
+            // nearby are loaded as they are.
+            var page_file = abs_file;
+            if (fonts_css) |css| if (std.mem.indexOf(u8, bytes, "<text") != null and selfContained(bytes)) {
+                if (try withStylesheet(a, bytes, css)) |copy| {
+                    const copy_rel = try std.fmt.allocPrint(a, "zig-out/edge-wrap/{s}.svg", .{t.id});
+                    try writeFile(env, copy_rel, copy);
+                    page_file = try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, copy_rel });
+                }
+            };
             const html = try std.fmt.allocPrint(a,
                 \\<!doctype html><meta charset="utf-8"><style>html,body{{margin:0;overflow:hidden;background:transparent}}
                 \\iframe{{border:0;display:block;width:{d}px;height:{d}px;zoom:{d}}}</style><iframe src="{s}"></iframe>
-            , .{ w, h, k, try fileUrl(a, env.repo_abs, abs_file) });
+            , .{ w, h, k, try fileUrl(a, env.repo_abs, page_file) });
             try writeFile(env, wrap_rel, html);
             const wrap_url = try fileUrl(a, env.repo_abs, try std.fmt.allocPrint(a, "{s}/{s}", .{ env.repo_abs, wrap_rel }));
             if (have_firefox) {

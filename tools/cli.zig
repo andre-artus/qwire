@@ -334,11 +334,14 @@ fn runnerCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, o
         .aliases = if (font_files.len == 0) &runner.resvg_font_aliases else &.{},
     });
     defer resvg_ctx.deinit();
+    // Against the browsers, which get the same files as @font-face (see `qwire refs`).
+    var browser_ctx = try svg.Context.init(gpa, .{ .font_files = font_files });
+    defer browser_ctx.deinit();
     var renderer = try draw.Renderer.init(.{});
     defer renderer.deinit();
     const wic = try win.wic.Factory.create();
     defer win.release(wic);
-    var env: runner.Env = .{ .gpa = gpa, .arena = arena, .io = io, .out = out, .ctx = &ctx, .resvg_ctx = &resvg_ctx, .renderer = &renderer, .wic = wic, .repo_abs = repo_abs };
+    var env: runner.Env = .{ .gpa = gpa, .arena = arena, .io = io, .out = out, .ctx = &ctx, .resvg_ctx = &resvg_ctx, .browser_ctx = &browser_ctx, .resvg_font_files = font_files, .renderer = &renderer, .wic = wic, .repo_abs = repo_abs };
     if (std.mem.eql(u8, cmd, "run")) return runner.run(&env, cfg);
     if (std.mem.eql(u8, cmd, "refs")) return runner.captureReferences(&env, cfg);
     const p = approve_path orelse {
