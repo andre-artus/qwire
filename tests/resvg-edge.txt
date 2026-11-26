@@ -38,3 +38,4 @@ text/direction/rtl-with-vertical-writing-mode
 filters/filter/in=FillPaint
 filters/filter/in=StrokePaint
 filters/filter/in=BackgroundImage
+paint-servers/radialGradient/fr=0.5                     # focal circle equal to the end circle

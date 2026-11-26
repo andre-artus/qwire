@@ -333,6 +333,27 @@ test "clip-path on a child of clipPath clips what that child adds" {
     try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
 }
 
+test "SVG 2 radial gradients: a focal point outside the circle makes a cone; equal circles paint nothing" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Focal point at (18, 10), end circle at (10, 10) r 5: a cone opening to the left.
+    var p = try f.render(head ++
+        \\<radialGradient id='g' gradientUnits='userSpaceOnUse' cx='10' cy='10' r='5' fx='18' fy='10'>
+        \\<stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient>
+        \\<radialGradient id='e' fr='0.5'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient>
+        \\<rect width='20' height='15' fill='url(#g)'/>
+        \\<rect y='15' width='5' height='5' fill='url(#e)'/>
+        \\</svg>
+    , .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 255, 255 }, px(p, 1, 10)); // past the end circle: the last stop
+    try testing.expect(px(p, 10, 10)[3] == 255); // inside the cone
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 18, 2)); // beside the focal point: outside the cone
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 19, 10)); // behind it
+    try expectColor(.{ 0, 0, 0, 0 }, px(p, 2, 17)); // focal circle = end circle: nothing
+    try testing.expectEqual(@as(usize, 0), f.diags.items.items.len);
+}
+
 test "gradient href: geometry only from the same kind; clipPath transform outside objectBoundingBox" {
     var f = try Fixture.init();
     defer f.deinit();

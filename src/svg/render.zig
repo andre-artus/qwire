@@ -1169,25 +1169,23 @@ pub const Builder = struct {
             const cy = coord(b, el, "cy", "50%", obb, .y, st);
             const r = coord(b, el, "r", "50%", obb, .other, st);
             if (!(r > 0)) return .{ .solid = stops.items[stops.items.len - 1].color };
-            var fx = if (b.chainAttr(el, "fx") != null) coord(b, el, "fx", "50%", obb, .x, st) else cx;
-            var fy = if (b.chainAttr(el, "fy") != null) coord(b, el, "fy", "50%", obb, .y, st) else cy;
-            if (b.chainAttr(el, "fr")) |fr| {
-                if (coord(b, el, "fr", "0%", obb, .other, st) != 0)
-                    diag.reportFallback(b.diags, .approximation, b.loc(fr.el), "radial gradient focal radius (fr)", .{}, "drawn with fr=0", .{});
+            const fx = if (b.chainAttr(el, "fx") != null) coord(b, el, "fx", "50%", obb, .x, st) else cx;
+            const fy = if (b.chainAttr(el, "fy") != null) coord(b, el, "fy", "50%", obb, .y, st) else cy;
+            var fr: f32 = 0;
+            if (b.chainAttr(el, "fr")) |a| {
+                fr = coord(b, el, "fr", "0%", obb, .other, st);
+                if (fr < 0) {
+                    diag.reportFallback(b.diags, .invalid_value, b.loc(a.el), "negative fr on a radial gradient", .{}, "using 0", .{});
+                    fr = 0;
+                }
             }
-            // A focal point outside the circle is moved onto it (SVG 1.1 behaviour).
-            const dx = fx - cx;
-            const dy = fy - cy;
-            const dist = @sqrt(dx * dx + dy * dy);
-            if (dist > r * 0.999) {
-                const k = r * 0.999 / dist;
-                fx = cx + dx * k;
-                fy = cy + dy * k;
-                diag.reportFallback(b.diags, .approximation, b.loc(el), "radial gradient focal point outside the circle", .{}, "moved onto the circle", .{});
-            }
+            // SVG 2: the gradient runs from the focal circle (fx, fy, fr) to the end circle
+            // (cx, cy, r), whatever their placement (a focal circle reaching outside gives a
+            // cone, nothing painted beyond it).
             g.p1 = .{ .x = cx, .y = cy };
             g.p2 = .{ .x = fx, .y = fy };
             g.r = r;
+            g.fr = fr;
         }
         _ = user;
         return .{ .gradient = try b.d.addGradient(g) };

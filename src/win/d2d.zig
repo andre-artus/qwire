@@ -383,7 +383,8 @@ pub const DeviceContext = extern struct {
         CreateImageBrush: *const fn (Self, *Image, *const ImageBrushProperties, ?*const BrushProperties, *?*Brush) callconv(.winapi) HRESULT, // 65
         _p66: Pad, // 66 CreateBitmapBrush
         CreateCommandList: *const fn (Self, *?*CommandList) callconv(.winapi) HRESULT, // 67
-        _p68: [5]Pad, // 68 IsDxgiFormatSupported .. 72 GetGlyphRunWorldBounds
+        _p68: [4]Pad, // 68 IsDxgiFormatSupported .. 71 GetImageWorldBounds
+        GetGlyphRunWorldBounds: *const fn (Self, Point2F, *const GlyphRun, u32, *RectF) callconv(.winapi) HRESULT, // 72
         GetDevice: *const fn (Self, *?*Device) callconv(.winapi) void, // 73
         SetTarget: *const fn (Self, ?*Image) callconv(.winapi) void, // 74
         GetTarget: *const fn (Self, *?*Image) callconv(.winapi) void, // 75
@@ -496,6 +497,12 @@ pub const DeviceContext = extern struct {
     /// Draws a bitmap into `dest`; `nearest` uses nearest-neighbour sampling.
     pub fn drawBitmap(self: *DeviceContext, b: *Bitmap1, dest: RectF, opacity: f32, nearest: bool) void {
         self.vtbl.DrawBitmap(self, b, &dest, opacity, if (nearest) 0 else 1, null);
+    }
+    /// The device-space bounds of a glyph run drawn with the current transform.
+    pub fn glyphRunWorldBounds(self: *DeviceContext, origin: Point2F, run: *const GlyphRun) Error!RectF {
+        var r: RectF = undefined;
+        try check(self.vtbl.GetGlyphRunWorldBounds(self, origin, run, 0, &r));
+        return r;
     }
     pub fn createImageBrush(self: *DeviceContext, img: *Image, props: ImageBrushProperties, bp: BrushProperties) Error!*Brush {
         var out: ?*Brush = null;

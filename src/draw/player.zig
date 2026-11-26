@@ -177,7 +177,15 @@ const State = struct {
         return acc.?;
     }
 
+    /// What a brush paints: the device-space bounds, and the transform of the drawing call
+    /// (for gradients Direct2D can't draw, made as an image of exactly that area).
+    const Area = struct { bounds: d2d.RectF, world: g.Matrix };
+
     fn brush(s: *State, paint: dr.Paint, opacity: f32, extra: g.Matrix) Error!*d2d.Brush {
+        return s.brushFor(paint, opacity, extra, null);
+    }
+
+    fn brushFor(s: *State, paint: dr.Paint, opacity: f32, extra: g.Matrix, area: ?Area) Error!*d2d.Brush {
         switch (paint) {
             .solid => |c| return s.dc.createSolidBrush(color(c), opacity),
             .pattern => |pi| {
@@ -196,6 +204,9 @@ const State = struct {
             },
             .gradient => |gi| {
                 const gr = s.d.gradients.items[gi];
+                if (gr.kind == .radial and needsConical(gr)) {
+                    if (area) |ar| return s.conicalBrush(gr, opacity, gr.transform.then(extra).then(ar.world), ar);
+                }
                 var stops: [256]d2d.GradientStop = undefined;
                 const n = @min(gr.stops.len, stops.len);
                 for (gr.stops[0..n], 0..) |st, k| stops[k] = .{ .position = st.offset, .color = color(st.color) };
@@ -219,10 +230,129 @@ const State = struct {
         }
     }
 
+    /// An SVG 2 radial gradient Direct2D's brush can't draw (a focal radius, or the focal
+    /// point on or outside the end circle): evaluated for each pixel of the area, as an
+    /// image brush. `to_device` maps gradient space to device pixels.
+    fn conicalBrush(s: *State, gr: dr.Gradient, opacity: f32, to_device: g.Matrix, area: Area) Error!*d2d.Brush {
+        const clear = d2d.ColorF{ .r = 0, .g = 0, .b = 0, .a = 0 };
+        const inv = to_device.invert() orelse return s.dc.createSolidBrush(clear, 0);
+        const lim: f32 = 32768;
+        const x0 = @floor(std.math.clamp(area.bounds.left, -lim, lim));
+        const y0 = @floor(std.math.clamp(area.bounds.top, -lim, lim));
+        const x1 = @ceil(std.math.clamp(area.bounds.right, -lim, lim));
+        const y1 = @ceil(std.math.clamp(area.bounds.bottom, -lim, lim));
+        if (!(x1 > x0) or !(y1 > y0)) return s.dc.createSolidBrush(clear, 0);
+        // At most 2048 pixels a side (larger areas are sampled more coarsely).
+        const step = @max(1, @max(x1 - x0, y1 - y0) / 2048);
+        const pw: u32 = @intFromFloat(@ceil((x1 - x0) / step));
+        const ph: u32 = @intFromFloat(@ceil((y1 - y0) / step));
+        const lut = gradientLut(gr);
+        const pixels = try s.gpa.alloc(u8, @as(usize, pw) * ph * 4);
+        defer s.gpa.free(pixels);
+        for (0..ph) |j| for (0..pw) |i| {
+            const dp: g.Point = .{ .x = x0 + (@as(f32, @floatFromInt(i)) + 0.5) * step, .y = y0 + (@as(f32, @floatFromInt(j)) + 0.5) * step };
+            const c: [4]u8 = if (conicalT(gr, inv.apply(dp))) |t| lut[@intFromFloat(@round(spreadT(gr.spread, t) * (lut_size - 1)))] else .{ 0, 0, 0, 0 };
+            @memcpy(pixels[(j * pw + i) * 4 ..][0..4], &c);
+        };
+        const bmp = try s.dc.createBitmapFrom(.{ .width = pw, .height = ph }, pixels, pw * 4);
+        defer win.release(bmp);
+        // Bitmap pixels to device pixels, then to the drawing call's coordinates.
+        const world_inv = area.world.invert() orelse return s.dc.createSolidBrush(clear, 0);
+        const bt = g.Matrix.scale(step, step).then(g.Matrix.translate(x0, y0)).then(world_inv);
+        return s.dc.createImageBrush(@ptrCast(bmp), .{
+            .source = .{ .left = 0, .top = 0, .right = @floatFromInt(pw), .bottom = @floatFromInt(ph) },
+            .extend_x = d2d.EXTEND_MODE_CLAMP,
+            .extend_y = d2d.EXTEND_MODE_CLAMP,
+        }, .{ .opacity = opacity, .transform = toD2D(bt) });
+    }
+
     fn setTransform(s: *State, m: g.Matrix) void {
         s.dc.setTransform(toD2D(m.then(s.base)));
     }
 };
+
+/// Whether a radial gradient is beyond Direct2D's brush: that draws a zero focal radius with
+/// the focal point strictly inside the circle (where SVG 1.1 and 2 agree).
+fn needsConical(gr: dr.Gradient) bool {
+    if (gr.fr > 0) return true;
+    const d = gr.p2.sub(gr.p1);
+    return @sqrt(d.x * d.x + d.y * d.y) >= gr.r * 0.999;
+}
+
+/// The gradient position at gradient-space point `p` (SVG 2 / canvas two-circle radial
+/// gradient): the largest t whose circle, interpolated from the focal circle (t = 0) to the
+/// end circle (t = 1) with a radius of at least 0, passes through p; null if none does.
+fn conicalT(gr: dr.Gradient, p: g.Point) ?f32 {
+    const cd = gr.p1.sub(gr.p2);
+    const dr_ = gr.r - gr.fr;
+    const e = p.sub(gr.p2);
+    const a = cd.x * cd.x + cd.y * cd.y - dr_ * dr_;
+    const b = e.x * cd.x + e.y * cd.y + gr.fr * dr_;
+    const c = e.x * e.x + e.y * e.y - gr.fr * gr.fr;
+    if (@abs(a) < 1e-9) {
+        if (@abs(b) < 1e-12) return null;
+        const t = c / (2 * b);
+        return if (gr.fr + t * dr_ >= 0) t else null;
+    }
+    const disc = b * b - a * c;
+    if (disc < 0) return null;
+    const sq = @sqrt(disc);
+    const t1 = (b + sq) / a;
+    const t2 = (b - sq) / a;
+    const hi = @max(t1, t2);
+    const lo = @min(t1, t2);
+    if (gr.fr + hi * dr_ >= 0) return hi;
+    if (gr.fr + lo * dr_ >= 0) return lo;
+    return null;
+}
+
+fn spreadT(spread: dr.Spread, t: f32) f32 {
+    return switch (spread) {
+        .pad => std.math.clamp(t, 0, 1),
+        .repeat => t - @floor(t),
+        .reflect => blk: {
+            const m = t - 2 * @floor(t / 2);
+            break :blk if (m > 1) 2 - m else m;
+        },
+    };
+}
+
+const lut_size = 1024;
+
+/// Premultiplied BGRA colours of a gradient's stops at lut_size positions over [0, 1]
+/// (interpolated in sRGB between straight colours, as Direct2D's stops are).
+fn gradientLut(gr: dr.Gradient) [lut_size][4]u8 {
+    var out: [lut_size][4]u8 = undefined;
+    const stops = gr.stops;
+    for (&out, 0..) |*px, k| {
+        const t: f32 = @as(f32, @floatFromInt(k)) / (lut_size - 1);
+        var col = stops[stops.len - 1].color;
+        if (t <= stops[0].offset) {
+            col = stops[0].color;
+        } else for (stops[1..], 1..) |st, n| {
+            if (t <= st.offset) {
+                const prev = stops[n - 1];
+                const span = st.offset - prev.offset;
+                const f = if (span > 0) (t - prev.offset) / span else 1;
+                col = .{
+                    .r = prev.color.r + (st.color.r - prev.color.r) * f,
+                    .g = prev.color.g + (st.color.g - prev.color.g) * f,
+                    .b = prev.color.b + (st.color.b - prev.color.b) * f,
+                    .a = prev.color.a + (st.color.a - prev.color.a) * f,
+                };
+                break;
+            }
+        }
+        const a = std.math.clamp(col.a, 0, 1);
+        px.* = .{
+            @intFromFloat(@round(std.math.clamp(col.b, 0, 1) * a * 255)),
+            @intFromFloat(@round(std.math.clamp(col.g, 0, 1) * a * 255)),
+            @intFromFloat(@round(std.math.clamp(col.r, 0, 1) * a * 255)),
+            @intFromFloat(@round(a * 255)),
+        };
+    }
+    return out;
+}
 
 /// A closed path geometry with no figures. (Direct2D fails EndDraw, or crashes in
 /// CombineWithGeometry, on a path geometry that was never opened and closed.)
@@ -464,7 +594,8 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
     while (i < to) : (i += 1) switch (cmds[i]) {
         .fill => |f| {
             const geo = try s.path(f.path);
-            const b = try s.brush(f.paint, f.opacity, .identity);
+            const world = f.transform.then(s.base);
+            const b = try s.brushFor(f.paint, f.opacity, .identity, .{ .bounds = geo.bounds(toD2D(world)) catch .infinite, .world = world });
             defer win.release(b);
             s.setTransform(f.transform);
             dc.fillGeometry(geo, b);
@@ -476,13 +607,15 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 // Stroke in the drawing's coordinates: transform the geometry, not the pen.
                 const geo = try s.factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
                 defer win.release(geo);
-                const b = try s.brush(st.paint, st.opacity, st.transform);
+                const world = s.base;
+                const b = try s.brushFor(st.paint, st.opacity, st.transform, .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world });
                 defer win.release(b);
                 s.setTransform(.identity);
                 dc.drawGeometry(geo, b, stroke.width, style);
             } else {
                 const geo = try s.path(st.path);
-                const b = try s.brush(st.paint, st.opacity, .identity);
+                const world = st.transform.then(s.base);
+                const b = try s.brushFor(st.paint, st.opacity, .identity, .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world });
                 defer win.release(b);
                 s.setTransform(st.transform);
                 dc.drawGeometry(geo, b, stroke.width, style);
@@ -490,11 +623,9 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
         },
         .glyphs => |gl| {
             const run = d.runs.items[gl.run];
-            const b = try s.brush(gl.paint, gl.opacity, .identity);
-            defer win.release(b);
             s.setTransform(gl.transform);
             dc.setTextRenderingParams(s.text_params[@intFromBool(gl.outline)]);
-            dc.drawGlyphRun(pt(run.origin), &.{
+            const glyph_run: d2d.GlyphRun = .{
                 .font_face = d.faces.items[run.face],
                 .font_em_size = run.em_size,
                 .glyph_count = @intCast(run.glyphs.len),
@@ -503,7 +634,11 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 .glyph_offsets = if (run.offsets.len == 0) null else run.offsets.ptr,
                 .is_sideways = @intFromBool(run.sideways),
                 .bidi_level = @intFromBool(run.rtl),
-            }, b);
+            };
+            const world = gl.transform.then(s.base);
+            const b = try s.brushFor(gl.paint, gl.opacity, .identity, .{ .bounds = dc.glyphRunWorldBounds(pt(run.origin), &glyph_run) catch .infinite, .world = world });
+            defer win.release(b);
+            dc.drawGlyphRun(pt(run.origin), &glyph_run, b);
         },
         .image => |im| {
             const img = d.images.items[im.image];

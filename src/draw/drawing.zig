@@ -42,8 +42,9 @@ pub const Gradient = struct {
     /// Linear: start and end. Radial: centre and focal point.
     p1: Point,
     p2: Point,
-    /// Radial: radius (in gradient space).
+    /// Radial: radius (in gradient space), and the focal circle's radius (SVG 2 `fr`).
     r: f32 = 0,
+    fr: f32 = 0,
     spread: Spread = .pad,
     /// Gradient space to user space (gradientTransform, objectBoundingBox mapping).
     transform: Matrix = .identity,
