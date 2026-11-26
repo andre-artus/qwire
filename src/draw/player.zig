@@ -94,6 +94,55 @@ pub fn createGeometry(factory: *d2d.Factory1, p: g.Path) Error!*d2d.Geometry {
     return geo.geometry();
 }
 
+const Shared = struct {
+    saved_params: ?*anyopaque = null,
+    outline_params: ?*anyopaque = null,
+    outline_checked: bool = false,
+    dwrite4: ?*win.dwrite.Factory4 = null,
+    dwrite4_checked: bool = false,
+    /// Per-face colour-font cache (0 = unknown, 1 = monochrome, 2 = colour font).
+    face_color: [64]u8 = @splat(0),
+
+    fn deinit(sh: *Shared) void {
+        if (sh.outline_params) |p| win.release(p);
+        if (sh.dwrite4) |f| win.release(f);
+        sh.outline_params = null;
+        sh.dwrite4 = null;
+    }
+
+    fn textParams(sh: *Shared, outline: bool) ?*anyopaque {
+        if (!outline) return sh.saved_params;
+        if (!sh.outline_checked) {
+            sh.outline_checked = true;
+            sh.outline_params = outlineParams();
+        }
+        return sh.outline_params;
+    }
+
+    fn isColorFace(sh: *Shared, face_idx: u32, face: *anyopaque) bool {
+        if (face_idx < sh.face_color.len and sh.face_color[face_idx] != 0)
+            return sh.face_color[face_idx] == 2;
+        const is_color = blk: {
+            const face2 = win.base.query(win.dwrite.FontFace2, face) orelse break :blk false;
+            defer win.release(face2);
+            break :blk face2.vtbl.IsColorFont(face2) != 0;
+        };
+        if (face_idx < sh.face_color.len) sh.face_color[face_idx] = if (is_color) 2 else 1;
+        return is_color;
+    }
+
+    fn getDWrite4(sh: *Shared) ?*win.dwrite.Factory4 {
+        if (!sh.dwrite4_checked) {
+            sh.dwrite4_checked = true;
+            if (win.dwrite.Factory2.create()) |f| {
+                defer win.release(f);
+                sh.dwrite4 = win.base.query(win.dwrite.Factory4, f);
+            } else |_| {}
+        }
+        return sh.dwrite4;
+    }
+};
+
 const State = struct {
     d: *dr.Drawing,
     dc: *d2d.DeviceContext,
@@ -104,10 +153,24 @@ const State = struct {
     cmds: []const dr.Command,
     aux: *Aux = undefined,
     level: usize = 0,
-    /// Text rendering params: the context's own, and outline ones (Glyphs.outline).
-    text_params: [2]?*anyopaque = .{ null, null },
-    /// For colour fonts (null where Windows lacks IDWriteFactory4).
-    dwrite4: ?*win.dwrite.Factory4 = null,
+    shared: *Shared,
+    /// Cached last solid brush for `dc` (reused across consecutive same-colour draws).
+    solid_brush: ?*d2d.Brush = null,
+    solid_color: dr.Color = .{ .r = -1, .g = -1, .b = -1, .a = -1 },
+    solid_opacity: f32 = -1,
+
+    fn fork(s: *const State) State {
+        var sub = s.*;
+        sub.solid_brush = null;
+        sub.solid_opacity = -1;
+        return sub;
+    }
+
+    fn releaseSolidBrush(s: *State) void {
+        if (s.solid_brush) |b| win.release(b);
+        s.solid_brush = null;
+        s.solid_opacity = -1;
+    }
 
     fn path(s: *State, i: u32) Error!*d2d.Geometry {
         if (s.d.cache.paths[i]) |x| return x;
@@ -189,13 +252,26 @@ const State = struct {
 
     fn brushFor(s: *State, paint: dr.Paint, opacity: f32, extra: g.Matrix, area: ?Area) Error!*d2d.Brush {
         switch (paint) {
-            .solid => |c| return s.dc.createSolidBrush(color(c), opacity),
+            .solid => |c| {
+                if (s.solid_brush) |b| {
+                    if (s.solid_opacity == opacity and std.meta.eql(s.solid_color, c))
+                        return win.addRef(b);
+                    win.release(b);
+                    s.solid_brush = null;
+                }
+                const b = try s.dc.createSolidBrush(color(c), opacity);
+                s.solid_brush = b;
+                s.solid_color = c;
+                s.solid_opacity = opacity;
+                return win.addRef(b);
+            },
             .pattern => |pi| {
                 const pat = s.d.patterns.items[pi];
                 if (!(pat.width > 0) or !(pat.height > 0)) return s.dc.createSolidBrush(.{ .r = 0, .g = 0, .b = 0, .a = 0 }, 0);
                 const rec = try s.aux.get(s.dc, s.level) orelse return s.dc.createSolidBrush(.{ .r = 0, .g = 0, .b = 0, .a = 0 }, 0);
                 // The tile's drawing in pattern space, then repeated by an image brush.
-                var sub = s.*;
+                var sub = s.fork();
+                defer sub.releaseSolidBrush();
                 sub.cmds = pat.commands;
                 sub.base = .identity;
                 const list = try recordRange(&sub, rec, 0, pat.commands.len, s.aux, s.level);
@@ -271,12 +347,9 @@ const State = struct {
     /// Draws a run in a colour font as its layers (COLR outlines in their colours, bitmap
     /// and SVG glyphs; outline layers with the text's brush). False if it has no colour
     /// glyphs (or Windows can't tell), to be drawn as usual.
-    fn drawColorGlyphs(s: *State, origin: d2d.Point2F, run: *const d2d.GlyphRun, text_brush: *d2d.Brush, opacity: f32, world: g.Matrix) Error!bool {
-        const f4 = s.dwrite4 orelse return false;
-        const face2 = win.base.query(win.dwrite.FontFace2, run.font_face) orelse return false;
-        const is_color = face2.vtbl.IsColorFont(face2) != 0;
-        win.release(face2);
-        if (!is_color) return false;
+    fn drawColorGlyphs(s: *State, face_idx: u32, origin: d2d.Point2F, run: *const d2d.GlyphRun, text_brush: *d2d.Brush, opacity: f32, world: g.Matrix) Error!bool {
+        if (!s.shared.isColorFace(face_idx, run.font_face)) return false;
+        const f4 = s.shared.getDWrite4() orelse return false;
         const formats = win.dwrite.GLYPH_IMAGE_TRUETYPE | win.dwrite.GLYPH_IMAGE_CFF | win.dwrite.GLYPH_IMAGE_COLR |
             win.dwrite.GLYPH_IMAGE_SVG | win.dwrite.GLYPH_IMAGE_PNG | win.dwrite.GLYPH_IMAGE_JPEG |
             win.dwrite.GLYPH_IMAGE_TIFF | win.dwrite.GLYPH_IMAGE_PREMULTIPLIED_B8G8R8A8;
@@ -438,19 +511,24 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
     }
     // ClearType is wrong for transformed or composited text.
     dc.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    const outline = outlineParams();
-    defer if (outline) |p| win.release(p);
 
     var aux: Aux = .{};
     defer aux.deinit();
-    const dwrite4 = blk: {
-        const f = win.dwrite.Factory2.create() catch break :blk null;
-        defer win.release(f);
-        break :blk win.base.query(win.dwrite.Factory4, f);
-    };
-    defer if (dwrite4) |f| win.release(f);
-    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .text_params = .{ saved_params, outline }, .dwrite4 = dwrite4 };
+    var shared: Shared = .{ .saved_params = saved_params };
+    defer shared.deinit();
+    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .shared = &shared };
+    defer s.releaseSolidBrush();
     try playRange(&s, 0, d.commands.items.len, &aux, 0);
+}
+
+fn needsArea(d: *const dr.Drawing, paint: dr.Paint) bool {
+    return switch (paint) {
+        .gradient => |gi| blk: {
+            const gr = d.gradients.items[gi];
+            break :blk gr.kind == .radial and needsConical(gr);
+        },
+        else => false,
+    };
 }
 
 /// Device contexts for recording filtered content, one per nesting level (a context that is
@@ -527,7 +605,8 @@ fn recordOver(s: *State, rec: *d2d.DeviceContext, under: ?*d2d.Image, from: usiz
         rec.setTransform(.identity);
         rec.drawImage(img);
     }
-    var sub = s.*;
+    var sub = s.fork();
+    defer sub.releaseSolidBrush();
     sub.dc = rec;
     const recorded = playRange(&sub, from, to, aux, level + 1);
     rec.endDraw() catch {};
@@ -563,7 +642,8 @@ fn runFilter(s: *State, rec: *d2d.DeviceContext, fg: dr.Command.FilterGroup, fro
     const full = fg.transform.then(s.base);
     var fs = full;
     var rest: g.Matrix = .identity;
-    var fsub = s.*;
+    var fsub = s.fork();
+    defer fsub.releaseSolidBrush();
     if (@abs(full.b) > 1e-6 or @abs(full.c) > 1e-6) aligned: {
         const sx = @sqrt(full.a * full.a + full.b * full.b);
         const sy = @sqrt(full.c * full.c + full.d * full.d);
@@ -774,8 +854,11 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
     while (i < to) : (i += 1) switch (cmds[i]) {
         .fill => |f| {
             const geo = try s.path(f.path);
-            const world = f.transform.then(s.base);
-            const b = try s.brushFor(f.paint, f.opacity, .identity, .{ .bounds = geo.bounds(toD2D(world)) catch .infinite, .world = world });
+            const area: ?State.Area = if (needsArea(d, f.paint)) blk: {
+                const world = f.transform.then(s.base);
+                break :blk .{ .bounds = geo.bounds(toD2D(world)) catch .infinite, .world = world };
+            } else null;
+            const b = try s.brushFor(f.paint, f.opacity, .identity, area);
             defer win.release(b);
             s.setTransform(f.transform);
             dc.fillGeometry(geo, b);
@@ -787,15 +870,21 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 // Stroke in the drawing's coordinates: transform the geometry, not the pen.
                 const geo = try s.factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
                 defer win.release(geo);
-                const world = s.base;
-                const b = try s.brushFor(st.paint, st.opacity, st.transform, .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world });
+                const area: ?State.Area = if (needsArea(d, st.paint)) .{
+                    .bounds = geo.widenedBounds(stroke.width, style, toD2D(s.base)) catch .infinite,
+                    .world = s.base,
+                } else null;
+                const b = try s.brushFor(st.paint, st.opacity, st.transform, area);
                 defer win.release(b);
                 s.setTransform(.identity);
                 dc.drawGeometry(geo, b, stroke.width, style);
             } else {
                 const geo = try s.path(st.path);
-                const world = st.transform.then(s.base);
-                const b = try s.brushFor(st.paint, st.opacity, .identity, .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world });
+                const area: ?State.Area = if (needsArea(d, st.paint)) blk: {
+                    const world = st.transform.then(s.base);
+                    break :blk .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world };
+                } else null;
+                const b = try s.brushFor(st.paint, st.opacity, .identity, area);
                 defer win.release(b);
                 s.setTransform(st.transform);
                 dc.drawGeometry(geo, b, stroke.width, style);
@@ -804,7 +893,7 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
         .glyphs => |gl| {
             const run = d.runs.items[gl.run];
             s.setTransform(gl.transform);
-            dc.setTextRenderingParams(s.text_params[@intFromBool(gl.outline)]);
+            dc.setTextRenderingParams(s.shared.textParams(gl.outline));
             const glyph_run: d2d.GlyphRun = .{
                 .font_face = d.faces.items[run.face],
                 .font_em_size = run.em_size,
@@ -816,9 +905,13 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
                 .bidi_level = @intFromBool(run.rtl),
             };
             const world = gl.transform.then(s.base);
-            const b = try s.brushFor(gl.paint, gl.opacity, .identity, .{ .bounds = dc.glyphRunWorldBounds(pt(run.origin), &glyph_run) catch .infinite, .world = world });
+            const area: ?State.Area = if (needsArea(d, gl.paint)) .{
+                .bounds = dc.glyphRunWorldBounds(pt(run.origin), &glyph_run) catch .infinite,
+                .world = world,
+            } else null;
+            const b = try s.brushFor(gl.paint, gl.opacity, .identity, area);
             defer win.release(b);
-            if (!try s.drawColorGlyphs(pt(run.origin), &glyph_run, b, gl.opacity, world))
+            if (!try s.drawColorGlyphs(run.face, pt(run.origin), &glyph_run, b, gl.opacity, world))
                 dc.drawGlyphRun(pt(run.origin), &glyph_run, b);
         },
         .image => |im| {
