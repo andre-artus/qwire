@@ -53,10 +53,10 @@ As with SVG: what can Windows do for us?
   not only Office's; input is UnicodeMath or MathML (LaTeX input exists in RichEdit 9, at least in Office's
   build). It's unclear how much of this is available on a Windows machine without Office, and how controllable
   it is (fonts, colours, drawing into Direct2D through `ITextServices2::TxDrawD2D`).
-  → **Spike first**, about a day: a windowless RichEdit, one math zone, build up a UnicodeMath and a LaTeX
-  formula, draw it with D2D, check the quality and what's available without Office. If it's complete and
-  controllable, it's Word-quality layout for free (with Word's look rather than TeX's), and the work becomes a
-  LaTeX-subset-to-UnicodeMath converter plus warnings.
+  → **Deferred as a separate endeavour**: we skip the RichEdit spike here and go straight to our own TeX +
+  OpenType `MATH` layout engine so `math` produces plain `Drawing` data like `svg`, stays independent of
+  Office/RichEdit quirks, and gives exact diagnostics. Evaluating RichEdit/LineServices can happen separately
+  later if desired.
 - **Our own layout engine** (the rest of this document) if the spike fails or is too limiting. Windows still
   provides: font access and glyph drawing (DirectWrite, including the raw MATH table via
   `IDWriteFontFace::TryGetFontTable`), drawing (Direct2D), and font fallback.
@@ -223,13 +223,19 @@ The same workflow as the SVG library (§12 there), sharing the tooling:
 5. Delimiters, accents, fonts, `\text`, colours, environments → tier 1; try in mdview behind a switch.
 6. Tier 2; replace MicroTeX.
 
-## 15. Open questions
+## 15. Decisions and open questions
 
-1. **RichEdit spike result**: Windows' engine, or our own?
-2. **Subset reference**: KaTeX's supported list as the definition (what most Markdown renderers implement), or a
-   list of our own?
-3. **Theme-aware colours**: should `\color{red}` in dark mode be a brighter red (via the stylesheet), or always
-   xcolor's red?
-
-Decided: the math and SVG libraries share one repository, qwire, each usable on its own; see
-[graphics-repository.md](graphics-repository.md).
+Decided:
+1. **Engine**: build our own TeX + OpenType `MATH` layout engine directly; evaluating RichEdit/LineServices is a
+   separate endeavour.
+2. **Subset reference**: KaTeX's supported functions/environments list, including Tier 2 constructs (`\xrightarrow`,
+   `\tag`, `\cancel`, `\substack`, `\sideset`, `\smash`, `\mathchoice`, `\genfrac`, optional inline line breaking);
+   print-only commands (`\pagebreak`, `\displaybreak`, `\allowdisplaybreaks`, `\\*`, etc.) are optionally ignored
+   via a setting.
+3. **Errors**: fail-closed — unknown commands, unsupported environments, and syntax errors report diagnostics and
+   return an error so the host renders the raw formula source in red.
+4. **Named colours**: fixed standard xcolor / CSS values plus formula-scoped `\definecolor{name}{model}{spec}` (`rgb`, `RGB`, `HTML`, `cmyk`, `gray`, `Gray`, `named`); default foreground still comes from the caller.
+5. **References & fonts**: compare like-for-like against LuaLaTeX (`unicode-math`), XeLaTeX (`unicode-math`), and Edge native MathML Core across Cambria Math, Latin Modern Math, STIX Two Math, and NewComputerModern Math (with KaTeX shown as a layout-only reference on `@lm` rows), loading private `.otf`/`.ttf` font files (`font_files`) ahead of installed system fonts. Missing glyphs fall back through OpenType `MATH` / symbol fonts before generic system fonts, always emitting a diagnostic.
+6. **Testbed CLI**: a separate `qwire-math` executable so `qwire` stays focused on SVG.
+7. **Repository**: `math` and `svg` share one repository, `qwire`, each usable on its own; see
+   [graphics-repository.md](graphics-repository.md).

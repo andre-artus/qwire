@@ -53,7 +53,7 @@ Parse, build and draw are separate: re-theming or resizing rebuilds without re-p
 | `font` | DirectWrite family lookup, generic families, per-character fallback (reported), glyph metrics and outlines |
 | `draw` | `Drawing` (plain data), its Direct2D player (device-independent resources cached), WARP rendering to pixels |
 | `svg` | XML → document → cascade → `Drawing` |
-| `math` | Placeholder: reports "not implemented" until the RichEdit spike decides its design |
+| `math` | LaTeX-subset math typesetter (lexer, macros, parser, TeX + OpenType `MATH` layout → `Drawing`) |
 
 ## Tool
 
@@ -166,7 +166,7 @@ transparent and `divisor="0"` as an error (the spec uses the default), feOffset 
 pixels, and an out-of-range `specularExponent` as an error. Those are for
 **Reference wrong** on the review page.
 
-**Milestone 4 (math):** not started; the RichEdit spike comes first (math requirements §3).
+**Milestone 4 (math):** in progress — own TeX + OpenType `MATH` layout engine (RichEdit/LineServices deferred as a separate endeavour), with a separate `qwire-math` testbed CLI comparing against LuaLaTeX (`unicode-math`) and KaTeX across Cambria Math and Latin Modern Math.
 
 ## Decisions taken while setting up
 

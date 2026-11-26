@@ -73,12 +73,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "diag", .module = diag },
             .{ .name = "win", .module = win },
+            .{ .name = "css", .module = css },
             .{ .name = "font", .module = font },
             .{ .name = "draw", .module = draw },
         },
     });
 
-    // ------------------------------------------------------------ the qwire tool
+    // ------------------------------------------------------------ the qwire tool (SVG)
     const tool = b.createModule(.{
         .root_source_file = b.path("tools/cli.zig"),
         .target = target,
@@ -89,7 +90,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "draw", .module = draw },
             .{ .name = "css", .module = css },
             .{ .name = "svg", .module = svg },
-            .{ .name = "math", .module = math },
         },
     });
     const exe = b.addExecutable(.{ .name = "qwire", .root_module = tool });
@@ -99,13 +99,35 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.setCwd(b.path("."));
     run_cmd.addPassthruArgs();
-    b.step("run", "Run the qwire tool: zig build run -- svg in.svg out.png").dependOn(&run_cmd.step);
+    b.step("run", "Run the qwire SVG tool: zig build run -- svg in.svg out.png").dependOn(&run_cmd.step);
+
+    // ------------------------------------------------------------ the qwire-math tool (separate exe)
+    const math_tool = b.createModule(.{
+        .root_source_file = b.path("tools/math_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "diag", .module = diag },
+            .{ .name = "win", .module = win },
+            .{ .name = "draw", .module = draw },
+            .{ .name = "css", .module = css },
+            .{ .name = "math", .module = math },
+        },
+    });
+    const math_exe = b.addExecutable(.{ .name = "qwire-math", .root_module = math_tool });
+    b.installArtifact(math_exe);
+
+    const run_math_cmd = b.addRunArtifact(math_exe);
+    run_math_cmd.step.dependOn(b.getInstallStep());
+    run_math_cmd.setCwd(b.path("."));
+    run_math_cmd.addPassthruArgs();
+    b.step("run-math", "Run the qwire-math testbed CLI: zig build run-math -- render \"\\frac{a}{b}\" out.png").dependOn(&run_math_cmd.step);
 
     // ------------------------------------------------------------ tests
     // Unit tests of every module, then the approved-baseline regression for both libraries.
     const test_step = b.step("test", "Unit tests and the approved-baseline regression");
     const unit_step = b.step("unit", "Unit tests only");
-    for ([_]*std.Build.Module{ diag, win, css, font, draw, svg, math, tool }) |m| {
+    for ([_]*std.Build.Module{ diag, win, css, font, draw, svg, math, tool, math_tool }) |m| {
         const t = b.addTest(.{ .root_module = m });
         const run_t = b.addRunArtifact(t);
         unit_step.dependOn(&run_t.step);
@@ -116,4 +138,10 @@ pub fn build(b: *std.Build) void {
     regression.addArgs(&.{ "run", "--check" });
     regression.step.dependOn(unit_step);
     test_step.dependOn(&regression.step);
+
+    const math_regression = b.addRunArtifact(math_exe);
+    math_regression.setCwd(b.path("."));
+    math_regression.addArgs(&.{ "run", "--check" });
+    math_regression.step.dependOn(unit_step);
+    test_step.dependOn(&math_regression.step);
 }

@@ -10,6 +10,8 @@ const win = @import("win");
 const diag = @import("diag");
 const draw = @import("draw");
 const dw = win.dwrite;
+pub const math_table = @import("math_table.zig");
+pub const MathTable = math_table.MathTable;
 
 pub const Style = enum(u8) { normal, italic, oblique };
 
@@ -71,6 +73,39 @@ pub const Face = struct {
     pub fn scale(f: *const Face, size: f32) f32 {
         return size / @as(f32, @floatFromInt(f.metrics.design_units_per_em));
     }
+
+    pub fn glyphIndex(f: *const Face, cp: u32) dw.Error!u16 {
+        var out: [1]u16 = .{0};
+        try f.face.glyphIndices(&.{cp}, &out);
+        return out[0];
+    }
+
+    pub const GlyphBox = struct {
+        /// Horizontal advance in design units.
+        advance: i32,
+        /// Ink ascent above the baseline in design units (can be negative if wholly below).
+        ascent: i32,
+        /// Ink descent below the baseline in design units (positive downward; can be negative if wholly above).
+        descent: i32,
+        left_side_bearing: i32,
+        right_side_bearing: i32,
+    };
+
+    pub fn glyphBox(f: *const Face, gid: u16) dw.Error!GlyphBox {
+        var m: [1]dw.GlyphMetrics = undefined;
+        try f.face.designGlyphMetrics(&.{gid}, &m);
+        const g = m[0];
+        const ascent: i32 = g.vertical_origin_y - g.top_side_bearing;
+        const adv_h: i32 = @intCast(g.advance_height);
+        const descent: i32 = adv_h - g.bottom_side_bearing - g.vertical_origin_y;
+        return .{
+            .advance = @intCast(g.advance_width),
+            .ascent = ascent,
+            .descent = descent,
+            .left_side_bearing = g.left_side_bearing,
+            .right_side_bearing = g.right_side_bearing,
+        };
+    }
 };
 
 extern "kernel32" fn AcquireSRWLockExclusive(*SRWLock) callconv(.winapi) void;
@@ -101,6 +136,8 @@ pub const Fonts = struct {
     variations: std.AutoHashMapUnmanaged(u64, *Face) = .empty,
     /// Faces known to have no variations (their instances are themselves).
     static_faces: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// Cached OpenType `MATH` tables (null if the face has no MATH table), keyed by IDWriteFontFace.
+    math_tables: std.AutoHashMapUnmanaged(usize, ?*MathTable) = .empty,
 
     pub const Error = dw.Error || error{OutOfMemory};
 
@@ -153,6 +190,7 @@ pub const Fonts = struct {
         while (it2.next()) |v| releaseFace(v.*);
         var it3 = self.variations.valueIterator();
         while (it3.next()) |v| win.release(v.*.face);
+        self.math_tables.deinit(self.gpa);
         self.variations.deinit(self.gpa);
         self.static_faces.deinit(self.gpa);
         self.fallback_faces.deinit(self.gpa);
@@ -415,6 +453,35 @@ pub const Fonts = struct {
         const f = try self.makeFace(font);
         try self.fallback_faces.put(self.gpa, key, f);
         return f;
+    }
+
+    /// The parsed OpenType `MATH` table (and `GSUB` for `ssty`/`dtls`/`flac`) of `face`,
+    /// or null if the face has no valid MATH table. Cached in `self.arena`.
+    pub fn mathTable(self: *Fonts, face: *const Face) Error!?*const MathTable {
+        AcquireSRWLockExclusive(&self.lock);
+        defer ReleaseSRWLockExclusive(&self.lock);
+        const key = @intFromPtr(face.face);
+        if (self.math_tables.get(key)) |cached| return cached;
+        const a = self.arena.allocator();
+        const raw_math = try face.face.table("MATH") orelse {
+            try self.math_tables.put(self.gpa, key, null);
+            return null;
+        };
+        defer raw_math.release();
+        const math_bytes = try a.dupe(u8, raw_math.data);
+        var gsub_bytes: ?[]u8 = null;
+        if (try face.face.table("GSUB")) |raw_gsub| {
+            defer raw_gsub.release();
+            gsub_bytes = try a.dupe(u8, raw_gsub.data);
+        }
+        const parsed = MathTable.parse(math_bytes, gsub_bytes) orelse {
+            try self.math_tables.put(self.gpa, key, null);
+            return null;
+        };
+        const ptr = try a.create(MathTable);
+        ptr.* = parsed;
+        try self.math_tables.put(self.gpa, key, ptr);
+        return ptr;
     }
 };
 
@@ -861,4 +928,54 @@ test "combining marks are shaped in canonical order" {
     try std.testing.expectEqualSlices(u16, canonical.glyphs, written.glyphs);
     try std.testing.expectEqual(3, written.clusters.len);
     try std.testing.expectEqual(written.clusters[0], written.clusters[2]); // one cluster
+}
+
+test "MATH table and glyph boxes on Cambria Math" {
+    _ = math_table;
+    const gpa = std.testing.allocator;
+    var fonts = try Fonts.init(gpa, .{});
+    defer fonts.deinit();
+    const cm = (try fonts.family("Cambria Math", 400, .normal)).?;
+    const mt = (try fonts.mathTable(cm)).?;
+    // Sanity-check key constants in design units (Cambria Math is 2048 UPM).
+    try std.testing.expect(mt.constants.script_percent_scale_down >= 60 and mt.constants.script_percent_scale_down <= 85);
+    try std.testing.expect(mt.constants.script_script_percent_scale_down >= 45 and mt.constants.script_script_percent_scale_down <= 70);
+    try std.testing.expect(mt.constants.axis_height > 0);
+    try std.testing.expect(mt.constants.fraction_rule_thickness > 0);
+    try std.testing.expect(mt.constants.radical_degree_bottom_raise_percent > 0);
+
+    // Check glyph box against DirectWrite outline bounds for 'g' (has descent) and '(' (stretchy).
+    for ([_]u32{ 'g', 'H', '(', 0x2211, 0x222B, 0x221A }) |cp| {
+        const gid = try cm.glyphIndex(cp);
+        try std.testing.expect(gid != 0);
+        const gb = try cm.glyphBox(gid);
+        const sz: f32 = 100;
+        const sc = cm.scale(sz);
+        var b: draw.PathBuilder = .{};
+        defer b.deinit(gpa);
+        const adv = [_]f32{@as(f32, @floatFromInt(gb.advance)) * sc};
+        try outline(cm.face, sz, &.{gid}, &adv, &.{}, gpa, &b, .identity, .{});
+        const ob = (draw.Path{ .verbs = b.verbs.items, .points = b.points.items }).bounds().?;
+        // In outline coordinates y is down: top is -ascent, bottom is +descent.
+        try std.testing.expectApproxEqAbs(-@as(f32, @floatFromInt(gb.ascent)) * sc, ob.y, 1.5);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(gb.descent)) * sc, ob.bottom(), 1.5);
+    }
+
+    // Check vertical construction & assembly for '(' and horizontal for overbrace (U+23DE).
+    var vbuf: [16]math_table.Variant = undefined;
+    var pbuf: [16]math_table.Part = undefined;
+    const lparen_gid = try cm.glyphIndex('(');
+    const lcons = mt.construction(lparen_gid, true, &vbuf, &pbuf).?;
+    try std.testing.expect(lcons.variants.len >= 3);
+    try std.testing.expect(lcons.assembly != null);
+    var placed: [32]math_table.PlacedPiece = undefined;
+    const assembled = math_table.assembleGlyph(lcons.assembly.?, mt.minConnectorOverlap(), 8000, &placed).?;
+    try std.testing.expect(assembled.advance >= 7999);
+
+    // Check ssty alternate on italic 'x' (U+1D465).
+    const x_gid = try cm.glyphIndex(0x1D465);
+    const x_s1 = mt.scriptGlyph(x_gid, 1);
+    const x_s2 = mt.scriptGlyph(x_gid, 2);
+    try std.testing.expect(x_s1 != x_gid);
+    try std.testing.expect(x_s2 != x_s1);
 }

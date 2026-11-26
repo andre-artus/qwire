@@ -13,7 +13,6 @@ const win = @import("win");
 const draw = @import("draw");
 const diag = @import("diag");
 const svg = @import("svg");
-const math = @import("math");
 const runner = @import("runner.zig");
 const FileResolver = @import("resolver.zig").FileResolver;
 const css = @import("css");
@@ -69,7 +68,6 @@ pub fn main(init: std.process.Init) !u8 {
     const cmd = args[1];
     const rest = args[2..];
     if (std.mem.eql(u8, cmd, "svg")) return svgCommand(gpa, io, arena, out, rest);
-    if (std.mem.eql(u8, cmd, "math")) return mathCommand(gpa, out, rest);
     if (std.mem.eql(u8, cmd, "fonts")) return fontsCommand(gpa, out, rest);
     if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "approve") or std.mem.eql(u8, cmd, "refs")) {
         return runnerCommand(gpa, io, arena, out, cmd, rest);
@@ -225,22 +223,6 @@ fn fontsCommand(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]c
     }
     try out.print("\n(w->x: weight w is drawn with the face of weight x; w*: synthesised bold)\n", .{});
     return if (missing > 0) 1 else 0;
-}
-
-fn mathCommand(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !u8 {
-    if (args.len < 2) {
-        try out.writeAll("qwire math: needs <formula> <out.png>\n");
-        return 2;
-    }
-    var diags: diag.Diagnostics = .init(gpa);
-    defer diags.deinit();
-    defer diags.write(out, "formula") catch {};
-    var f = math.typeset(gpa, args[0], .{ .diagnostics = &diags }) catch |e| {
-        try out.print("not typeset: {t}\n", .{e});
-        return 1;
-    };
-    f.deinit();
-    return 0;
 }
 
 /// The .ttf/.otf files in the resvg suite's sibling `fonts` folder.

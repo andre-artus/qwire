@@ -92,8 +92,9 @@ docs/         the requirements documents, principles, fonts
 2. **`css`**: needed by `svg` early, and by mdview's styling.
 3. **SVG first** (decided): paths and paint → text → servers and groups → tier 1 → into mdview, replacing
    lunasvg.
-4. **Math**: the RichEdit spike (math requirements §3) decides how `math` is built; then MATH table and glyph
-   assembly → parser and layout → tier 1 → into mdview, replacing MicroTeX. The spike can run any time before.
+4. **Math**: own TeX + OpenType `MATH` layout engine (RichEdit/LineServices deferred as a separate endeavour);
+   MATH table and glyph assembly → lexer, macros, parser, layout → tier 1 + tier 2, tested with the separate
+   `qwire-math` testbed CLI against LuaLaTeX and KaTeX → into mdview, replacing MicroTeX.
 5. mdview uses `css` for project stylesheets once it's in place.
 
 ## Open questions
