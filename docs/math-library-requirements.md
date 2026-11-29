@@ -1,26 +1,29 @@
 # A Zig math typesetter on DirectWrite: requirements
 
-A formula typesetter for Windows 10 and later, written in Zig: LaTeX math notation in, Direct2D drawing out,
-using the OpenType MATH fonts installed in Windows. It lives in the same repository as the SVG library
+> **Status:** Tiers 1–2 (plus `CD` commutative diagrams) implemented and integrated into `mdview` (replacing
+> `MicroTeX`). See [../README.md](../README.md) for build and test commands.
+
+A formula typesetter for Windows 10 (1809+) and later, written in pure Zig (zero `libc`): LaTeX math notation in,
+Direct2D `Drawing` out, using the OpenType `MATH` fonts installed in Windows (or private font files supplied by the
+host). It lives in the same repository as the SVG library
 ([svg-library-requirements.md](svg-library-requirements.md)) and shares its principles, test workflow and
-foundation modules ([graphics-repository.md](graphics-repository.md)), but can be used on its own. When it's
-ready it replaces MicroTeX in mdview.
+foundation modules ([graphics-repository.md](graphics-repository.md)), while remaining usable on its own.
 
 The typesetter is the `math` module of the **qwire** repository.
 
 ## 1. Why
 
-mdview typesets `$...$`, `$$...$$` and ```` ```math ```` with vendored MicroTeX (C++) through a shim, compiling its
-drawing commands into cached Direct2D geometries. It works, with costs:
+`mdview` originally typeset `$...$`, `$$...$$` and ```` ```math ```` with vendored `MicroTeX` (C++) through a shim,
+compiling its drawing commands into cached Direct2D geometries. It worked, with costs:
 
-- **An embedded font.** MicroTeX needs its own `.clm2` font format, so Latin Modern Math is compiled into
-  mdview.exe: 1.3 MB of a 3 MB program. It can't use installed fonts, so formulas can't match the document's
-  choice (Cambria Math, STIX Two Math...).
-- **C++.** MicroTeX and libc++ are most of the rest of the binary's C++ weight and its build time.
-- **Quirks we can't fix without patching it** (from the README): `\color` ignored outside arrays, only
-  `#RRGGBB` colours, `\lim` puts its limits beside instead of below.
-- **Silent behaviour.** Some unsupported input is dropped or approximated without saying so, which goes against
-  mdview's principle of showing problems ([principles.md](principles.md)).
+- **An embedded font.** MicroTeX needed its own `.clm2` font format, so Latin Modern Math was compiled into
+  `mdview.exe`: 1.3 MB of a ~3 MB program. It couldn't use installed fonts, so formulas couldn't match the
+  document's choice (Cambria Math, STIX Two Math...).
+- **C++.** MicroTeX and `libc++` were most of the rest of the binary's C++ weight and its build time.
+- **Quirks we couldn't fix without patching it:** `\color` ignored outside arrays, only `#RRGGBB` colours, `\lim`
+  putting its limits beside instead of below.
+- **Silent behaviour.** Some unsupported input was dropped or approximated without saying so, which went against
+  the principle of showing problems ([principles.md](principles.md)).
 
 ## 2. The notation: keep LaTeX math
 
@@ -57,9 +60,9 @@ As with SVG: what can Windows do for us?
   OpenType `MATH` layout engine so `math` produces plain `Drawing` data like `svg`, stays independent of
   Office/RichEdit quirks, and gives exact diagnostics. Evaluating RichEdit/LineServices can happen separately
   later if desired.
-- **Our own layout engine** (the rest of this document) if the spike fails or is too limiting. Windows still
-  provides: font access and glyph drawing (DirectWrite, including the raw MATH table via
-  `IDWriteFontFace::TryGetFontTable`), drawing (Direct2D), and font fallback.
+- **Our own layout engine** (implemented in this module): Windows still provides font access and glyph drawing
+  (DirectWrite, including the raw `MATH` table via `IDWriteFontFace::TryGetFontTable`), drawing (Direct2D), and
+  font fallback.
 
 ## 4. Goals (own engine)
 
@@ -97,7 +100,7 @@ Fonts: the MATH table (constants, glyph info, variants) is parsed in Zig from th
 glyph metrics and drawing go through DirectWrite. Characters missing from the math font use DirectWrite's
 fallback, with a diagnostic.
 
-## 6. API sketch
+## 6. Public API
 
 ```zig
 const math = @import("math");
@@ -106,13 +109,15 @@ var ctx = try math.Context.init(gpa, .{ .dwrite = dwrite_factory });  // fonts, 
 defer ctx.deinit();
 
 var diags: math.Diagnostics = .init(gpa);
+defer diags.deinit();
 var macros = try math.Macros.parse(gpa, preamble_source, &diags);      // from the document's front matter
+defer macros.deinit();
+
 var formula = try math.typeset(gpa, &ctx, source, .{
     .style = .display,                      // or .text for inline
     .font = "Cambria Math",                 // missing → fallback + diagnostic
     .size = 16,                             // DIPs
-    .color = text_color,
-    .color_scheme = .dark,                  // for theme-aware named colours
+    .color = text_color,                    // default foreground colour
     .macros = &macros,
     .diagnostics = &diags,
 });
@@ -123,45 +128,47 @@ try formula.drawing.draw(device_context, transform);
 
 ## 7. Feature scope
 
-**1** = first usable version (replaces MicroTeX for the owner's documents), **2** = soon after, **3** = later.
+**1** = first usable version (replaces MicroTeX for real documents), **2** = soon after, **3** = later.
 
-| Feature | Tier |
-|---|---|
-| Letters, digits, Greek (`\alpha` … `\Omega`, `\varepsilon`, `\varphi`...), Unicode input | 1 |
-| Symbols: relations, binary operators, arrows, set and logic symbols, `\infty`, `\partial`, `\nabla`, `\ell`, dots (`\ldots`, `\cdots`, `\vdots`, `\ddots`) | 1 |
-| `^`, `_`, primes (`'`, `''`), `\frac`, `\dfrac`, `\tfrac`, `\binom`, `\sqrt`, `\sqrt[n]` | 1 |
-| Large operators with limits: `\sum`, `\prod`, `\int` (and `\iint`, `\oint`...), `\lim`, `\max`, `\min`, `\sup`, `\inf`, `\limits` / `\nolimits` | 1 |
-| Functions: `\sin` … `\log`, `\exp`, `\det`, `\gcd`, `\operatorname{}`, `\DeclareMathOperator` | 1 |
-| Delimiters: `\left`/`\right`/`\middle`, `\big`…`\Bigg`, all standard delimiters, `\lvert`, `\langle`... | 1 |
-| Accents: `\hat`, `\bar`, `\vec`, `\dot`, `\ddot`, `\tilde`, `\widehat`, `\widetilde`, `\overline`, `\underline`, `\overrightarrow` | 1 |
-| `\overbrace`, `\underbrace` (with labels), `\overset`, `\underset`, `\stackrel` | 1 |
-| Fonts: `\mathrm`, `\mathbf`, `\mathit`, `\mathsf`, `\mathtt`, `\mathbb`, `\mathcal`, `\mathfrak`, `\mathscr`, `\boldsymbol`, `\bm` (via Unicode math alphanumerics) | 1 |
-| `\text{}`, `\textbf{}`, `\textit{}` (in the paired text font) | 1 |
-| Spacing: `\,` `\:` `\;` `\!` `\quad` `\qquad` `\ ` `\hspace{}`, `\phantom`, `\hphantom`, `\vphantom` | 1 |
-| Environments: `matrix`, `pmatrix`, `bmatrix`, `Bmatrix`, `vmatrix`, `Vmatrix`, `cases`, `array` (column spec), `aligned`, `align`/`align*`, `gather`, `split`, `alignedat` | 1 |
-| Colour: `\color{}`, `\textcolor{}{}`, `\colorbox` with names, `#hex`, `rgb`; working everywhere (unlike MicroTeX) | 1 |
-| `\not`, `\boxed`, `\cancel`, `\bcancel`, `\xcancel` | 1 / 2 |
-| `\tag{}`, `\notag`, equation numbering in display maths | 2 |
-| Extensible arrows: `\xrightarrow{}`, `\xleftarrow{}`, `\xleftrightarrow` | 2 |
-| `\substack`, `\sideset`, `\smash`, `\mathchoice`, `\genfrac` | 2 |
-| `\href` / `\url` in maths | 3 |
-| Chemistry (`\ce{}` from mhchem), units (`\SI` from siunitx), commutative diagrams (`CD`) | 3 |
-| Line breaking of long inline formulas at relations and operators | 2 |
+| Feature | Tier | Status |
+|---|---|---|
+| Letters, digits, Greek (`\alpha` … `\Omega`, `\varepsilon`, `\varphi`...), Unicode input | 1 | Done |
+| Symbols: relations, binary operators, arrows, set and logic symbols, `\infty`, `\partial`, `\nabla`, `\ell`, dots (`\ldots`, `\cdots`, `\vdots`, `\ddots`) | 1 | Done |
+| `^`, `_`, primes (`'`, `''`), `\frac`, `\dfrac`, `\tfrac`, `\binom`, `\sqrt`, `\sqrt[n]` | 1 | Done |
+| Large operators with limits: `\sum`, `\prod`, `\int` (and `\iint`, `\oint`...), `\lim`, `\max`, `\min`, `\sup`, `\inf`, `\limits` / `\nolimits` | 1 | Done |
+| Functions: `\sin` … `\log`, `\exp`, `\det`, `\gcd`, `\operatorname{}`, `\DeclareMathOperator` | 1 | Done |
+| Delimiters: `\left`/`\right`/`\middle`, `\big`…`\Bigg`, all standard delimiters, `\lvert`, `\langle`... | 1 | Done |
+| Accents: `\hat`, `\bar`, `\vec`, `\dot`, `\ddot`, `\tilde`, `\widehat`, `\widetilde`, `\overline`, `\underline`, `\overrightarrow` | 1 | Done |
+| `\overbrace`, `\underbrace` (with labels), `\overset`, `\underset`, `\stackrel` | 1 | Done |
+| Fonts: `\mathrm`, `\mathbf`, `\mathit`, `\mathsf`, `\mathtt`, `\mathbb`, `\mathcal`, `\mathfrak`, `\mathscr`, `\boldsymbol`, `\bm` (via Unicode math alphanumerics) | 1 | Done |
+| `\text{}`, `\textbf{}`, `\textit{}` (in the paired text font) | 1 | Done |
+| Spacing: `\,` `\:` `\;` `\!` `\quad` `\qquad` `\ ` `\hspace{}`, `\phantom`, `\hphantom`, `\vphantom` | 1 | Done |
+| Environments: `matrix`, `pmatrix`, `bmatrix`, `Bmatrix`, `vmatrix`, `Vmatrix`, `cases`, `array` (column spec), `aligned`, `align`/`align*`, `gather`, `split`, `alignedat` | 1 | Done |
+| Colour: `\color{}`, `\textcolor{}{}`, `\colorbox`, `\definecolor` with names, `#hex`, `rgb`, `RGB`, `HTML`, `cmyk`, `gray`; working everywhere | 1 | Done |
+| `\not`, `\boxed`, `\cancel`, `\bcancel`, `\xcancel`, `\sout` | 1 / 2 | Done |
+| `\tag{}`, `\notag` / `\nonumber`, equation numbering in display maths | 2 | Done |
+| Extensible arrows: `\xrightarrow{}`, `\xleftarrow{}`, `\xleftrightarrow`, `\xRightarrow`, `\xLeftarrow`, `\xLeftrightarrow` | 2 | Done |
+| `\substack`, `\sideset`, `\smash`, `\mathchoice`, `\genfrac` | 2 | Done |
+| Line breaking of long inline formulas at relations and operators (`Options.max_width`) | 2 | Done |
+| Commutative diagrams (`CD`) | 3 | Done |
+| `\href` / `\url` in maths | 3 | Planned |
+| Chemistry (`\ce{}` from mhchem), units (`\SI` from siunitx) | 3 | Planned |
 
 ## 8. Fonts and theming
 
-- The math font comes from mdview's settings: front matter or the project stylesheet ([principles.md](principles.md)),
-  default Cambria Math. A missing font falls back to Cambria Math with a warning naming the missing one.
-- Text inside maths (`\text{}`, `\operatorname`) uses the paired text font: Cambria for Cambria Math, Latin
-  Modern Roman for Latin Modern Math (if installed; else the body font, with a warning), STIX Two Text for STIX
-  Two Math. The pairing table is data the host can override.
-- Formulas take the surrounding text colour by default, so they follow light and dark like text.
-- Named colours in `\color{}` can resolve through the host: the document's stylesheet can define `red` for dark
-  mode (open question 3), otherwise the standard xcolor values.
+- The math font comes from the host's settings (`mdview` reads `math-font` from YAML front matter, defaulting to
+  Cambria Math). A missing font falls back to Cambria Math with a diagnostic naming the missing one.
+- Text inside maths (`\text{}`, `\operatorname`) uses the paired text font from `default_font_pairs` (or host
+  `Context.Options.text_pairs`): Cambria for Cambria Math, Latin Modern Roman for Latin Modern Math (if installed;
+  else fallback with a diagnostic), STIX Two Text for STIX Two Math, etc.
+- Formulas take the surrounding text colour by default (in `mdview`, a sentinel default foreground lets cached
+  formulas recolour dynamically for light/dark themes without re-typesetting).
+- Named colours in `\color{}` resolve standard xcolor / CSS colour names plus formula-scoped
+  `\definecolor{name}{model}{spec}` (see §15 Decision 4).
 
 ## 9. Preamble: macros per document and project
 
-Like Pandoc's `header-includes`, macros live in the document or project, not in each formula:
+Like Pandoc's `header-includes`, macros live in the document's YAML front matter, not repeated in each formula:
 
 ```yaml
 ---
@@ -172,8 +179,9 @@ header-includes: |
 ---
 ```
 
-The project stylesheet's folder can also hold a `macros.tex` (or a key pointing to one) that applies to every
-document under it. Pandoc-compatible key names where they exist, so the same front matter works in Pandoc.
+`mdview` parses `math-font` and `header-includes` from YAML front matter (using Pandoc-compatible key names so
+the same front matter works in Pandoc). A project-wide `macros.tex` file next to `mdview.css` remains a possible
+future extension.
 
 ## 10. Diagnostics
 
@@ -200,32 +208,34 @@ The same workflow as the SVG library (§12 there), sharing the tooling:
 
 - Corpus: formulas from the owner's documents, mdview's `samples/math.md`, KaTeX's and MathJax's test pages,
   and TeXbook-style edge cases (scripts on scripts, nested fractions, big delimiters, limits).
-- References: KaTeX and MathJax rendered in Chrome; XeLaTeX or LuaLaTeX with the same OpenType math font if
-  installed. They often disagree in details; the owner decides on the review page.
+- References: LuaLaTeX (`unicode-math`), XeLaTeX (`unicode-math`), Edge native MathML Core, and KaTeX (for layout
+  comparison on `@lm` rows). They often disagree in details; the owner decides on the review page.
 - Unit tests without Direct2D: lexer, macro expansion, parser (the math list for small inputs), layout numbers
   for simple cases against hand-computed TeX values.
 
-## 13. Replacing MicroTeX in mdview
+## 13. Integration in `mdview` (replacing `MicroTeX`)
 
-- Same interface as now: inline formulas are DirectWrite inline objects with width, ascent and descent; display
-  formulas are centred blocks; failed formulas show their source in red, now with a warning.
-- Removes `third_party/microtex`, `cpp/math_shim.cpp`, the C++ flags, libc++ (if lunasvg is gone too), and the
-  embedded `latinmodern-math.clm2`. With lunasvg gone too, mdview.exe should be a fraction of today's 3 MB
-  (measure; don't promise).
-- Switch-over when the owner's documents typeset at least as well as with MicroTeX, approved on the review page.
+Completed (`mdview/src/math.zig`):
+
+- Inline formulas are DirectWrite inline objects with `width`, `ascent`, and `descent`; display formulas are
+  centred blocks; failed formulas show their raw source in red alongside a diagnostic in the warning bar.
+- `third_party/microtex`, `cpp/math_shim.cpp`, all C++ build flags, `libc++`/`libc`, and the embedded
+  `latinmodern-math.clm2` have been deleted. Together with replacing `lunasvg` (by `qwire` `svg`) and `md4c` (by
+  `vellum`), `mdview.exe` dropped from ~2.9 MB to ~1.0 MB (`ReleaseSmall`) with zero C/C++ runtime dependencies.
 
 ## 14. Milestones
 
-1. **RichEdit spike** (§3), and decide.
-2. Shared skeleton with the SVG project: bindings, Drawing and D2D player, test runner and review page.
-3. MATH table reader, glyph variants and assembly, a single atom drawn correctly at all four styles.
-4. Lexer, parser, macros; scripts, fractions, radicals, operators with limits, spacing.
-5. Delimiters, accents, fonts, `\text`, colours, environments → tier 1; try in mdview behind a switch.
-6. Tier 2; replace MicroTeX.
+1. **RichEdit spike** *(deferred as a separate endeavour; see §3 and §15)*.
+2. **Shared skeleton** *(done)*: bindings, `Drawing` and D2D player, test runner and review page.
+3. **OpenType `MATH` foundation** *(done)*: `MATH` table reader, glyph variants and stretchy assembly, all four
+   TeX math styles.
+4. **Core engine** *(done)*: lexer, parser, macros, scripts, fractions, radicals, operators with limits, spacing.
+5. **Tier 1** *(done)*: delimiters, accents, fonts, `\text`, colours, environments.
+6. **Tier 2 & `mdview` switch-over** *(done)*: `\tag`, `\cancel`, extensible arrows, `\substack`, `\sideset`,
+   `\smash`, `\mathchoice`, `\genfrac`, `CD`, optional inline line breaking; `MicroTeX` replaced in `mdview`.
 
-## 15. Decisions and open questions
+## 15. Decisions
 
-Decided:
 1. **Engine**: build our own TeX + OpenType `MATH` layout engine directly; evaluating RichEdit/LineServices is a
    separate endeavour.
 2. **Subset reference**: KaTeX's supported functions/environments list, including Tier 2 constructs (`\xrightarrow`,

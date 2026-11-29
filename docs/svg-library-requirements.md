@@ -1,29 +1,30 @@
 # A Zig SVG library on Direct2D: requirements
 
-A static-SVG renderer for Windows 10 and later, written in Zig, as a separate project. It understands SVG and
+> **Status:** Tiers 1–2 implemented and integrated into `mdview` (replacing `lunasvg`). See
+> [../README.md](../README.md) for current test coverage and build/review commands.
+
+A static-SVG renderer for Windows 10 (1809+) and later, written in pure Zig (zero `libc`). It understands SVG and
 CSS itself, and leaves drawing, text, fonts, filters, image decoding and XML parsing to what Windows provides
-(Direct2D, DirectWrite, WIC, XmlLite). When it's ready it replaces lunasvg in mdview.
+(Direct2D, DirectWrite, WIC, XmlLite).
 
-This document is the starting brief: what the library is for, how it's built, what it must support and when,
-and how we decide that it renders correctly. It shares a repository and foundation modules with the math
-typesetter ([graphics-repository.md](graphics-repository.md)), and can be used on its own.
-
-The library is the `svg` module of the **qwire** repository.
+This document records the requirements, architecture, feature tiers, testing workflow, and design decisions for the
+`svg` module of the **qwire** repository. It shares a repository and foundation modules with the math typesetter
+([graphics-repository.md](graphics-repository.md)), and can be used on its own.
 
 ## 1. Why
 
-mdview shows SVG images inline with vendored lunasvg + plutovg (C++/C, about 15,500 lines plus stb_truetype).
-It works, but every gap so far has needed a patch to someone else's code:
+`mdview` originally showed SVG images inline with vendored `lunasvg` + `plutovg` (C++/C, about 15,500 lines plus
+`stb_truetype`). It worked, but every gap needed a patch to someone else's code:
 
 - **Font fallback.** Text was drawn in one face per run; characters it lacked (subscript digits in Arial) came
   out as boxes. Patched in `graphics.cpp` + a new plutovg function.
 - **`paint-order`.** Not supported, so text halos (`paint-order="stroke"`) hid the text. Patched in five files.
-- **Dark mode.** Diagrams always render on white. Supporting `light-dark()` and `prefers-color-scheme` needs
-  changes to lunasvg's CSS parser, style cascade and API. That's the trigger for this project.
+- **Dark mode.** Diagrams always rendered on white. Supporting `light-dark()` and `prefers-color-scheme` needed
+  changes to lunasvg's CSS parser, style cascade and API. That was the trigger for this project.
 
-Most of lunasvg's code is a rasterizer, a stroker and a font reader: things Windows already does, on the GPU,
-better. What Windows lacks is the SVG and CSS logic, and that's exactly where the gaps above are. So the library
-is that logic, in Zig, on top of Windows' graphics stack.
+Most of lunasvg's code was a rasterizer, a stroker and a font reader: things Windows already does, on the GPU,
+better. What Windows lacked was the SVG and CSS logic, and that was exactly where the gaps above were. So the
+library implements that logic, in Zig, on top of Windows' graphics stack.
 
 ### Why not Windows' own SVG renderer
 
@@ -44,8 +45,8 @@ memory. mdview is deliberately "no web view, no runtime".
 2. **Theming as a first-class input.** The host says light or dark, its text colour and its accent; the SVG can
    respond via `light-dark()`, `@media (prefers-color-scheme)`, `color-scheme`, `currentColor` and custom
    properties.
-3. **Vector output.** The result is Direct2D drawing, so mdview can draw SVG at paint time like its formulas:
-   sharp at every zoom level, no bitmap re-render on zoom.
+3. **Vector output.** The result is a Direct2D `Drawing`, usable either for direct paint-time vector drawing or
+   for on-demand rasterization (`renderToPixels`) at exact device pixel dimensions.
 4. **Fit mdview's goals:** fast enough that you never wait, small (budgets in §11), nothing to install, no C
    toolchain.
 5. **Idiomatic Zig** (§3).
@@ -78,8 +79,8 @@ writing SVG.
   falls back only to show *something*, never to guess at intent.
 - **Installed fonts only.** No embedded fonts; everything comes from the fonts installed in Windows, through
   DirectWrite. Recommendations: [fonts.md](fonts.md).
-- **The CSS engine is its own module**, shared with mdview (document and project stylesheets) and the math
-  library (font and colour settings). See [principles.md](principles.md) §4.
+- **The CSS engine is its own module**, shared with `mdview` (document and project stylesheets) and `svg`. See
+  [principles.md](principles.md) §5.
 - **Data-oriented.** Elements in flat arrays (`std.MultiArrayList`) addressed by `u32` indices. Attribute and
   property names resolved to enums at parse time (comptime-generated tables). Computed styles are compact
   structs, not string maps.
@@ -192,7 +193,7 @@ Requirements on the API:
   `D2DERR_RECREATE_TARGET` without rebuilding the `Drawing`.
 - Parse and build can run on a worker thread; drawing happens on the thread that owns the device context.
 - Building can be cancelled (a flag checked between elements).
-- A small CLI (`svg render in.svg out.png --width 800 --dark`) for tests and debugging.
+- A small CLI (`qwire svg in.svg out.png --width 800 --dark`) for tests and debugging.
 
 ## 7. Feature scope
 
@@ -355,7 +356,7 @@ Correctness is judged against browsers; the project owner is the final arbiter.
 - Render through the real draw stage onto a **WARP** device (or the D2D software rasterizer) into a bitmap, so
   results don't depend on the GPU or driver. Pin the font set used in tests (system fonts, listed) so results
   are repeatable on this machine.
-- References: Chrome (headless screenshot), Firefox, resvg. Where they disagree, that's flagged, not
+- References: Edge (headless Chromium screenshot), Firefox, resvg. Where they disagree, that's flagged, not
   auto-resolved.
 - Comparison: per-pixel difference with an anti-aliasing tolerance (pixels differing beyond a threshold, plus a
   perceptual metric), producing a difference image. Exact matches aren't expected: Direct2D's anti-aliasing and
@@ -372,53 +373,49 @@ Correctness is judged against browsers; the project owner is the final arbiter.
 - `zig build test` runs the unit tests and the approved-baseline regression; capturing browser references is a
   separate, explicit step.
 
-## 13. Replacing lunasvg in mdview
+## 13. Integration in `mdview` (replacing `lunasvg`)
 
-mdview keeps lunasvg until the new library is ready. Integration:
+Completed: `third_party/lunasvg`, `cpp/svg_shim.cpp`, and all C/C++ build flags have been removed from `mdview`;
+`qwire` is consumed as a pure-Zig sibling dependency in `build.zig.zon`.
 
-- `intrinsicSize()` replaces `svgSize` in `src/images.zig`.
-- SVG images stop being bitmaps: parse + build on the image worker thread (as decoding is now), then draw the
-  `Drawing` in the paint pass, like formulas. Zoom and DPI changes no longer re-render anything.
-- A command list per visible SVG (released with the item when it leaves the live set, like layouts), with a
-  cached-bitmap fallback for files over a complexity threshold.
-- `Theme` from mdview's theme (scheme, text colour); rebuild on theme change.
-- The shared `svg.Context` uses mdview's existing DirectWrite factory, so SVG text uses the same fonts and
-  fallback as the rest of mdview.
-- `<image>` decoding through mdview's WIC code.
+How `mdview` integrates `svg` (`src/images.zig`):
 
-**Switch-over criteria:**
-
-1. Every SVG in the owner's real corpus renders at least as well as with lunasvg, approved on the review page.
-2. Budgets in §11 met; mdview.exe gets smaller.
-3. Then: delete `third_party/lunasvg` and `cpp/svg_shim.cpp`, remove the C++ flags from `build.zig`, add the
-   library as a `build.zig.zon` dependency. mdview then has no C++ left except MicroTeX.
+- Root `<svg>` intrinsic dimensions are probed quickly from the file header on document load so layout reserves the
+  right space immediately.
+- Parsing and rendering run on `mdview`'s background image worker thread via `qsvg.Document.parse` +
+  `qsvg.renderToPixels` into premultiplied BGRA at the exact on-screen pixel size; Direct2D bitmaps are created on
+  the UI thread and re-rendered automatically on zoom, DPI, theme, or host CSS variable changes.
+- `Theme` passes `mdview`'s light/dark scheme, text `currentColor`, and `:root` `--*` custom properties from
+  `mdview.css` / front-matter stylesheets.
+- Every `qwire` diagnostic (syntax errors, unsupported features, font substitutions) is forwarded into `mdview`'s
+  warning bar with file/line/column and click-to-jump.
 
 ## 14. Milestones
 
-1. **Skeleton**: repo, build, COM bindings for the needed interfaces, WARP pixel output, CLI, test runner and
-   review page, corpus collected, browser references captured. The workflow comes first, so every later step is
-   measured.
-2. **Paths and paint**: XmlLite input, element arrays, path grammar, shapes, transforms, solid fills and strokes,
-   dashes, the `Drawing` and its Direct2D player.
-3. **CSS and theming**: cascade, selectors, `var()`, `light-dark()`, `color-scheme`, media queries.
-4. **Text**: DirectWrite shaping and fallback, SVG positioning, baselines, anchors, `paint-order` via outlines.
-5. **Servers and groups**: gradients, markers, `use`/`symbol`, opacity layers, clip paths, masks, images.
-   → Tier 1 complete: try it in mdview behind a switch on the owner's corpus.
-6. **Tier 2**: patterns, filters via effects, blend modes, `textPath`, colour fonts, `calc()`.
-7. **Replace lunasvg in mdview** (§13).
-8. Tier 3 as needed, driven by files that actually show up.
+1. **Skeleton** *(done)*: repo, build, COM bindings, WARP pixel output, CLI, test runner and review page, corpus
+   collected, browser references captured.
+2. **Paths and paint** *(done)*: XmlLite input, element arrays, path grammar, shapes, transforms, solid fills and
+   strokes, dashes, the `Drawing` and its Direct2D player.
+3. **CSS and theming** *(done)*: cascade, selectors, `var()`, `light-dark()`, `color-scheme`, media queries.
+4. **Text** *(done)*: DirectWrite shaping and fallback, SVG positioning, baselines, anchors, `paint-order` via
+   outlines.
+5. **Servers and groups** *(done)*: gradients, markers, `use`/`symbol`, opacity layers, clip paths, masks, images.
+6. **Tier 2** *(done)*: patterns, full `fe*` filters via Direct2D effects, blend modes, `textPath`, colour fonts,
+   bidirectional and vertical text, variable fonts, `calc()`.
+7. **Replace `lunasvg` in `mdview`** *(done)* (§13).
+8. **Tier 3** *(as needed)*: driven by real files that show up (e.g., `hwb()`/`oklab()`/`color-mix()`, SVG 2
+   wrapping text).
 
-## 15. Open questions
+## 15. Decisions
 
-1. **`color-scheme: normal`**: follow the spec (light) only, or offer a host option to treat it as "follow the
-   host" for SVGs we can't edit? Given the source-first principle, probably spec only: the fix is one
-   `color-scheme` declaration in the SVG.
-2. **Command list vs cached bitmap** in mdview: which by default, and where the complexity threshold sits.
-   Needs measuring on real files.
-3. **Minimum Windows 10 version**: some interfaces need a given update (for example newer DirectWrite and
-   Direct2D interface versions). Fix a minimum build (1809? 21H2?) and check each interface against it.
-4. **Licence** for the new project (MIT matches mdview's dependencies).
-5. **Zig version**: 0.17.x like mdview, moving together.
-
-Decided: the SVG and math libraries share one repository, qwire, each usable on its own; see
-[graphics-repository.md](graphics-repository.md) for the modules, layout and shared tooling.
+1. **`color-scheme: normal`**: follows the spec (light) only; diagrams that adapt to dark mode declare
+   `color-scheme: light dark`.
+2. **Direct vector playback vs cached bitmap in `mdview`**: `qwire` exposes both `Drawing.draw()` (direct
+   Direct2D playback) and `renderToPixels()`. `mdview` uses `renderToPixels()` on its background image worker
+   thread at exact device pixel size (re-rendering on zoom, DPI, theme, or CSS variable changes) so heavy diagrams
+   never stall UI paint.
+3. **Minimum Windows 10 version**: **Windows 10 1809** (Direct2D 1.1, `IDWriteFactory2`, D3D11 WARP).
+4. **Licence**: **MIT** (committed in [../LICENSE](../LICENSE)).
+5. **Zig version**: **0.17.1** (kept in sync with `mdview` and `vellum`).
+6. **Repository**: `svg` and `math` share one repository, **qwire**, each usable on its own; see
+   [graphics-repository.md](graphics-repository.md).

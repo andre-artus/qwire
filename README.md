@@ -50,7 +50,7 @@ Parse, build and draw are separate: re-theming or resizing rebuilds without re-p
 | `win` | Hand-written COM bindings: Direct2D 1.1, Direct3D 11 (WARP device only), DirectWrite, WIC, XmlLite |
 | `diag` | `Diagnostics`: problems with kind, location, message and the fallback taken |
 | `css` | Tokenizer, stylesheet parser, selectors and specificity, cascade, `@media`, colours (incl. `light-dark()`), lengths, custom properties and `var()` |
-| `font` | DirectWrite family lookup, generic families, per-character fallback (reported), glyph metrics and outlines |
+| `font` | DirectWrite family lookup, generic families, per-character fallback (reported), glyph metrics/outlines, OpenType `MATH` table reader |
 | `draw` | `Drawing` (plain data), its Direct2D player (device-independent resources cached), WARP rendering to pixels |
 | `svg` | XML → document → cascade → `Drawing` |
 | `math` | LaTeX-subset math typesetter (lexer, macros, parser, TeX + OpenType `MATH` layout → `Drawing`) |
@@ -132,7 +132,7 @@ combinators, `:first-child`, `:last-child`, `:nth-child()`, `:not()`...), specif
 `!important`, `@media` (`prefers-color-scheme`, width/height, range syntax), `var()` with
 fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`).
 
-**Milestone 3 (SVG), tier 1 so far:**
+**Milestone 3 (SVG): done (tiers 1–2, integrated in `mdview`).**
 
 | Area | Done | Not yet (reported when met) |
 |---|---|---|

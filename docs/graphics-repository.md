@@ -5,8 +5,8 @@ The SVG renderer ([svg-library-requirements.md](svg-library-requirements.md)) an
 foundations are the same. Each is still usable on its own: an app can depend on just the SVG module, just the
 math module, or both, and gets only what that module needs.
 
-Start the new project from this page plus the two requirements documents, [principles.md](principles.md) and
-[fonts.md](fonts.md).
+See [principles.md](principles.md) and [fonts.md](fonts.md) for design principles and font coverage, and
+[../README.md](../README.md) for build commands, current coverage, and test workflows.
 
 ## Modules
 
@@ -42,9 +42,9 @@ without Direct2D, and stay free of Windows types so they could move elsewhere on
 
 ### Build
 
-`build.zig` exposes `svg` and `math` as named modules (and `css`, `draw`, `diag` for hosts that want them, as
-mdview will for document styling). An app adds the repository as a `build.zig.zon` dependency and imports what it
-uses:
+`build.zig` exposes `svg` and `math` as named modules (plus `css`, `draw`, `font`, `diag`, and `win` for hosts
+that want them, as `mdview` uses `css` for document stylesheets). An app adds the repository as a `build.zig.zon`
+dependency and imports what it uses:
 
 ```zig
 const qwire = b.dependency("qwire", .{ .target = target, .optimize = optimize });
@@ -58,47 +58,54 @@ Zig compiles only what's referenced, so an app using only `math` doesn't carry t
 
 | Tool | What |
 |---|---|
-| `zig build test` | Unit tests of every module, plus the approved-baseline regression for both libraries. |
-| CLI | `qwire svg in.svg out.png --width 800 --dark` and `qwire math "\frac{a}{b}" out.png --font "Cambria Math"`, for debugging and the test runner. |
-| Reference capture | A separate explicit step: Chrome (headless) for SVG and for KaTeX/MathJax maths, resvg, XeLaTeX/LuaLaTeX if installed. |
-| Review page | One HTML page per run for both libraries: our render, the references, the difference, the diagnostics; the owner marks correct / wrong / reference wrong; approved images become baselines. |
-| Fuzzing | Targets for the CSS parser, SVG attribute parsers, path data, the math lexer and parser. |
+| `zig build test` | Unit tests of every module (`zig build unit`), plus the approved-baseline regression for both `svg` and `math`. |
+| CLIs | `qwire` (`zig build run -- svg in.svg out.png --width 800 --dark`) for SVG, and `qwire-math` (`zig build run-math -- render "\frac{a}{b}" out.png --font "Cambria Math"`) for math debugging and testing. |
+| Reference capture | A separate explicit step: headless Edge, Firefox, and `resvg` for SVG; LuaLaTeX (`unicode-math`), XeLaTeX, Edge native MathML Core, and KaTeX for math. |
+| Review pages | HTML review pages per run (`qwire run` and `qwire-math run`): our render, references, pixel diff, and diagnostics; the owner marks correct / wrong / reference wrong and approves via `approve decisions.json` to commit baselines. |
 
 ## Repository layout
 
 ```
 build.zig, build.zig.zon, README.md, LICENSE
 src/
-  win/        bindings
-  diag.zig
-  css/        tokenizer, parser, selectors, cascade, values
-  font/       DirectWrite access, fallback, MATH table
-  draw/       Drawing data, Direct2D player, WARP pixels
-  svg/        model, parser, styling, building
-  math/       lexer, macros, parser, layout, building
+  win/        hand-written Win32/COM bindings (Direct2D, Direct3D WARP, DirectWrite, WIC, XmlLite)
+  diag.zig    structured diagnostics
+  css/        tokenizer, parser, selectors, cascade, media queries, values
+  font/       DirectWrite access, fallback, OpenType MATH table
+  draw/       Drawing data, geometry/filters, Direct2D player, WARP pixel output
+  svg/        model, XML parser, attributes, styling, text, filters, building
+  math/       lexer, macros, parser, symbols, colors, layout, flattening
 tools/
-  cli.zig     the command-line tool
-  runner.zig  test runner and review-page generator
+  cli.zig         qwire SVG CLI
+  runner.zig      SVG test runner and review-page generator
+  math_cli.zig    qwire-math CLI
+  math_runner.zig math test runner and review-page generator
+  compare.zig     per-pixel / diff image comparison
+  resolver.zig    local file resolver for tests and CLI
 tests/
-  svg/        corpus (resvg suite, W3C subset, own files), approved baselines, references
-  math/       corpus, approved baselines, references
-docs/         the requirements documents, principles, fonts
+  local.json            machine-local tool/suite paths (untracked)
+  resvg-references.txt  per-test reference spec overrides
+  svg/                  own corpus, approved baselines, references
+  math/                 own corpus, approved baselines, references
+docs/                   architecture, requirements, principles, fonts
 ```
 
 ## Milestones (both libraries)
 
-1. **Shared skeleton**: repository, `win` bindings for a first set of interfaces, `diag`, `draw` with WARP
-   output, CLI, test runner and review page. The workflow comes first, so everything after is measured.
-2. **`css`**: needed by `svg` early, and by mdview's styling.
-3. **SVG first** (decided): paths and paint → text → servers and groups → tier 1 → into mdview, replacing
-   lunasvg.
-4. **Math**: own TeX + OpenType `MATH` layout engine (RichEdit/LineServices deferred as a separate endeavour);
-   MATH table and glyph assembly → lexer, macros, parser, layout → tier 1 + tier 2, tested with the separate
-   `qwire-math` testbed CLI against LuaLaTeX and KaTeX → into mdview, replacing MicroTeX.
-5. mdview uses `css` for project stylesheets once it's in place.
+1. **Shared skeleton** *(done)*: repository, `win` bindings, `diag`, `draw` with WARP output, CLI, test runner,
+   and review page.
+2. **`css`** *(done)*: shared CSS tokenizer/parser/cascade used by `svg` and `mdview`'s document styling.
+3. **SVG** *(done, tiers 1–2)*: paths and paint → text → servers, groups, filters, blend modes, `textPath`,
+   colour fonts → integrated into `mdview`, replacing `lunasvg`.
+4. **Math** *(done, tiers 1–2)*: own TeX + OpenType `MATH` layout engine (RichEdit/LineServices deferred as a
+   separate endeavour); MATH table and glyph assembly → lexer, macros, parser, layout → tested with `qwire-math`
+   against LuaLaTeX, XeLaTeX, Edge MathML, and KaTeX → integrated into `mdview`, replacing `MicroTeX`.
+5. **`mdview` document styling** *(done)*: `mdview` uses `qwire`'s `css` module for `mdview.css`, front-matter
+   stylesheets, theming, and `:root` variables forwarded to SVG diagrams.
 
-## Open questions
+## Decisions
 
-1. **Licence**: MIT, like mdview's dependencies.
-
-Decided: the repository is **qwire**, its modules keep plain names (`svg`, `math`, `css`, ...); SVG first.
+- **Repository & modules:** named **qwire** with plain module names (`svg`, `math`, `css`, `draw`, `font`,
+  `diag`, `win`).
+- **Build order:** SVG first, then math (both complete through Tier 2 and integrated in `mdview`).
+- **Licence:** MIT (committed in [../LICENSE](../LICENSE)).
