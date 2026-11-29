@@ -1,8 +1,8 @@
 # qwire
 
-A static-SVG renderer and (later) a LaTeX-math typesetter for Windows 10+, in Zig, drawing
+A static-SVG renderer and LaTeX-math typesetter for Windows 10+, in pure Zig (zero `libc`), drawing
 with Direct2D and DirectWrite. Two libraries that share their foundations, each usable on its
-own. The command-line tool is for testing and debugging; apps use the libraries.
+own. The command-line tools are for testing and debugging; apps use the libraries.
 
 Requirements and design: [docs/graphics-repository.md](docs/graphics-repository.md),
 [docs/svg-library-requirements.md](docs/svg-library-requirements.md),
@@ -55,13 +55,14 @@ Parse, build and draw are separate: re-theming or resizing rebuilds without re-p
 | `svg` | XML → document → cascade → `Drawing` |
 | `math` | LaTeX-subset math typesetter (lexer, macros, parser, TeX + OpenType `MATH` layout → `Drawing`) |
 
-## Tool
+## Tools
 
 ```powershell
-zig build                                   # builds zig-out/bin/qwire.exe
+zig build                                        # builds zig-out/bin/qwire.exe and qwire-math.exe
 zig build run -- svg in.svg out.png --width 800 --dark
-zig build unit                              # unit tests of every module
-zig build test                              # unit tests + approved-baseline regression
+zig build run-math -- render "\frac{a}{b}" out.png
+zig build unit                                   # unit tests of every module
+zig build test                                   # unit tests + approved-baseline regressions (SVG + math)
 ```
 
 ### Test corpus and review
@@ -166,7 +167,7 @@ transparent and `divisor="0"` as an error (the spec uses the default), feOffset 
 pixels, and an out-of-range `specularExponent` as an error. Those are for
 **Reference wrong** on the review page.
 
-**Milestone 4 (math):** in progress — own TeX + OpenType `MATH` layout engine (RichEdit/LineServices deferred as a separate endeavour), with a separate `qwire-math` testbed CLI comparing against LuaLaTeX (`unicode-math`) and KaTeX across Cambria Math and Latin Modern Math.
+**Milestone 4 (math): done (tiers 1–2, integrated in `mdview`).** Own TeX + OpenType `MATH` layout engine (RichEdit/LineServices deferred as a separate endeavour), with macro expansion (`\newcommand`, `\renewcommand`, `\DeclareMathOperator`, etc.), colour support, matrices/aligned/cases/CD environments, and a separate `qwire-math` testbed CLI comparing against LuaLaTeX (`unicode-math`) and KaTeX across Cambria Math and Latin Modern Math.
 
 ## Decisions taken while setting up
 
