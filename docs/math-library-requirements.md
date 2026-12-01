@@ -179,9 +179,9 @@ header-includes: |
 ---
 ```
 
-`mdview` parses `math-font` and `header-includes` from YAML front matter (using Pandoc-compatible key names so
-the same front matter works in Pandoc). A project-wide `macros.tex` file next to `mdview.css` remains a possible
-future extension.
+`mdview` loads project-wide `macros.tex` automatically (walking up from the document's folder to the opened
+folder root, live-reloaded on change) and layers front-matter `macros:` (relative `.tex` files) and
+`header-includes` on top (using Pandoc-compatible key names so the same front matter works in Pandoc).
 
 ## 10. Diagnostics
 
