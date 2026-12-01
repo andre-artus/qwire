@@ -378,13 +378,17 @@ Correctness is judged against browsers; the project owner is the final arbiter.
 Completed: `third_party/lunasvg`, `cpp/svg_shim.cpp`, and all C/C++ build flags have been removed from `mdview`;
 `qwire` is consumed as a pure-Zig sibling dependency in `build.zig.zon`.
 
-How `mdview` integrates `svg` (`src/images.zig`):
+How `mdview` integrates `svg` (`src/images.zig`, `src/lightbox.zig`):
 
 - Root `<svg>` intrinsic dimensions are probed quickly from the file header on document load so layout reserves the
   right space immediately.
-- Parsing and rendering run on `mdview`'s background image worker thread via `qsvg.Document.parse` +
-  `qsvg.renderToPixels` into premultiplied BGRA at the exact on-screen pixel size; Direct2D bitmaps are created on
-  the UI thread and re-rendered automatically on zoom, DPI, theme, or host CSS variable changes.
+- On `mdview`'s background image worker thread, SVGs are parsed once into `qsvg.Document` and built into a vector
+  `qdraw.Drawing`. Theme and `:root` CSS variable changes rebuild the `Drawing` from the cached `Document` without
+  re-parsing XML.
+- On the UI thread, the `Drawing` is played directly onto the window's `ID2D1DeviceContext` via a cached
+  `ID2D1CommandList` (with a device-local offscreen bitmap cache for filter-intensive or unusually complex SVGs),
+  staying sharp at every zoom and DPI with no re-rasterization on zoom (including in `mdview`'s full-window vector
+  SVG zoom lightbox) and clean recovery after `D2DERR_RECREATE_TARGET`.
 - `Theme` passes `mdview`'s light/dark scheme, text `currentColor`, and `:root` `--*` custom properties from
   `mdview.css` / front-matter stylesheets.
 - Every `qwire` diagnostic (syntax errors, unsupported features, font substitutions) is forwarded into `mdview`'s
@@ -411,9 +415,10 @@ How `mdview` integrates `svg` (`src/images.zig`):
 1. **`color-scheme: normal`**: follows the spec (light) only; diagrams that adapt to dark mode declare
    `color-scheme: light dark`.
 2. **Direct vector playback vs cached bitmap in `mdview`**: `qwire` exposes both `Drawing.draw()` (direct
-   Direct2D playback) and `renderToPixels()`. `mdview` uses `renderToPixels()` on its background image worker
-   thread at exact device pixel size (re-rendering on zoom, DPI, theme, or CSS variable changes) so heavy diagrams
-   never stall UI paint.
+   Direct2D playback) and `renderToPixels()`. `mdview` builds a `qdraw.Drawing` on its background worker thread and
+   replays it directly onto `ID2D1DeviceContext` via a cached `ID2D1CommandList` (falling back to a device-local
+   offscreen bitmap cache for filter-intensive or unusually complex SVGs), staying crisp at all zoom levels and in
+   the vector SVG lightbox without stalling UI paint.
 3. **Minimum Windows 10 version**: **Windows 10 1809** (Direct2D 1.1, `IDWriteFactory2`, D3D11 WARP).
 4. **Licence**: **MIT** (committed in [../LICENSE](../LICENSE)).
 5. **Zig version**: **0.17.1** (kept in sync with `mdview` and `vellum`).
