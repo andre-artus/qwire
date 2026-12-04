@@ -43,6 +43,33 @@ Parse, build and draw are separate: re-theming or resizing rebuilds without re-p
 `diags` with its source location. COM must be initialised on the thread for `<image>`
 (WIC); everything else needs nothing beyond the system DLLs.
 
+### Thumbnails and previews
+
+For galleries of many SVGs, render on worker threads (one `svg.Renderer` per thread, one
+shared `svg.Context`) and keep the UI thread for showing pixels:
+
+```zig
+// Before parsing: the declared size, read from the root tag alone (placeholders, layout).
+const probe = svg.probeSize(first_4kb) orelse return; // null: not sure; parse instead
+// After building: is a quick draft pass worth it at this scale?
+const draft_first = drawing.cost().draftWorthwhile(scale);
+// Fit the drawing into the tile, and render into a reusable buffer.
+const m = svg.fitTransform(drawing.width, drawing.height, .{ .x = 0, .y = 0, .w = tw, .h = th }, .contain);
+try renderer.renderInto(&drawing, pixels, tw * 4, tw, th, m, .{ .draw = .{
+    .quality = if (draft_first) .draft else .normal, // draft skips filter effects and blend modes
+    .limits = .{ .max_blur_radius_px = 64, .max_filter_area_px = 4e6, .deadline_ns = 250 * std.time.ns_per_ms },
+    .diagnostics = &diags,
+} });
+```
+
+- `renderInto` keeps its bitmaps while the size repeats, so a run of same-size thumbnails
+  allocates nothing per render.
+- Over a limit, the filter is drawn as in draft and reported in `diags`. Past the
+  deadline, rendering stops with `error.DeadlineExceeded`.
+- Normal quality is unchanged by these options when no limit is hit.
+- `Drawing.drawWith(dc, transform, options)` takes the same quality and limits for
+  drawing straight onto a device context.
+
 ## Modules
 
 | Module | Contents |
@@ -59,7 +86,7 @@ Parse, build and draw are separate: re-theming or resizing rebuilds without re-p
 
 ```powershell
 zig build                                        # builds zig-out/bin/qwire.exe and qwire-math.exe
-zig build run -- svg in.svg out.png --width 800 --dark
+zig build run -- svg in.svg out.png --width 800 --dark   # --draft: draft quality
 zig build run-math -- render "\frac{a}{b}" out.png
 zig build unit                                   # unit tests of every module
 zig build test                                   # unit tests + approved-baseline regressions (SVG + math)

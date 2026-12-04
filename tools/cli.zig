@@ -28,6 +28,7 @@ const usage =
     \\      --background #rrggbb     background (default: transparent)
     \\      --var name=value         a host custom property, e.g. --var accent=#4493f8
     \\      --gpu                    render on the GPU instead of WARP
+    \\      --draft                  draft quality: skip filter effects and blend modes (fast previews)
     \\  qwire math <formula> <out.png> [--font NAME] [--size N]
     \\  qwire run [--check] [--filter TEXT] [--own] [--resvg [DIR]] [--limit N] [--out DIR]
     \\      render the test corpus (run it from the repository), compare with baselines and
@@ -108,6 +109,8 @@ fn svgCommand(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, out:
             gpu = true;
         } else if (std.mem.eql(u8, a, "--outline-text")) {
             opts.outline_text = true;
+        } else if (std.mem.eql(u8, a, "--draft")) {
+            opts.quality = .draft;
         } else if (std.mem.eql(u8, a, "--font-dir")) {
             font_dir = needs(out, args, &i, a) orelse return 2;
         } else if (std.mem.eql(u8, a, "--width") or std.mem.eql(u8, a, "--height")) {
