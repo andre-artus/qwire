@@ -82,9 +82,14 @@ pub fn build(doc: *const Document, gpa: std.mem.Allocator, fonts: *font.Fonts, w
 /// CSS px from width/height, else the viewBox, else 300 × 150 (SVG 2 §8.2, CSS 2 §10.3.2).
 pub fn intrinsicSize(doc: *const Document) [2]f32 {
     const root = doc.root;
-    const w = absoluteAttr(doc, root, "width");
-    const h = absoluteAttr(doc, root, "height");
-    const vb = if (doc.attr(root, "viewBox")) |v| attrs.parseViewBox(v) else null;
+    return sizeFromAttrs(doc.attr(root, "width"), doc.attr(root, "height"), doc.attr(root, "viewBox"));
+}
+
+/// `intrinsicSize` from the root's raw attribute values (shared with `probe.zig`).
+pub fn sizeFromAttrs(width: ?[]const u8, height: ?[]const u8, view_box: ?[]const u8) [2]f32 {
+    const w = absoluteLengthAttr(width);
+    const h = absoluteLengthAttr(height);
+    const vb = if (view_box) |v| attrs.parseViewBox(v) else null;
     if (w != null and h != null) return .{ w.?, h.? };
     if (vb) |box| if (box.w > 0 and box.h > 0) {
         if (w) |ww| return .{ ww, ww * box.h / box.w };
@@ -94,8 +99,8 @@ pub fn intrinsicSize(doc: *const Document) [2]f32 {
     return .{ w orelse 300, h orelse 150 };
 }
 
-fn absoluteAttr(doc: *const Document, el: u32, name: []const u8) ?f32 {
-    const v = doc.attr(el, name) orelse return null;
+fn absoluteLengthAttr(value: ?[]const u8) ?f32 {
+    const v = value orelse return null;
     const l = attrs.parseLength(v) orelse return null;
     const px = style_mod.absoluteLength(l, 16, 16) orelse return null;
     return if (px > 0) px else null;

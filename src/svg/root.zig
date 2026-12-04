@@ -22,6 +22,7 @@ const css = @import("css");
 const document = @import("document.zig");
 const render = @import("render.zig");
 const style = @import("style.zig");
+const probe = @import("probe.zig");
 
 pub const Diagnostics = diag.Diagnostics;
 pub const Diagnostic = diag.Diagnostic;
@@ -33,6 +34,9 @@ pub const ColorScheme = css.ColorScheme;
 pub const Limits = document.Limits;
 pub const ParseOptions = document.ParseOptions;
 pub const BuildOptions = render.Options;
+/// The size an SVG declares, read from its root tag without parsing (see `probeSize`).
+pub const Probe = probe.Probe;
+pub const probeSize = probe.probeSize;
 pub const Resolver = render.Resolver;
 pub const GenericFamilies = font.GenericFamilies;
 pub const Pixmap = draw.Pixmap;
@@ -147,4 +151,5 @@ test {
     _ = document;
     _ = @import("tests.zig");
     _ = @import("text.zig");
+    _ = probe;
 }
