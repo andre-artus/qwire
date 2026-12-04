@@ -23,6 +23,7 @@ const document = @import("document.zig");
 const render = @import("render.zig");
 const style = @import("style.zig");
 const probe = @import("probe.zig");
+const host_style = @import("host_style.zig");
 
 pub const Diagnostics = diag.Diagnostics;
 pub const Diagnostic = diag.Diagnostic;
@@ -30,6 +31,9 @@ pub const Drawing = draw.Drawing;
 pub const Color = draw.Color;
 pub const Matrix = draw.Matrix;
 pub const Theme = style.Theme;
+/// A host page's stylesheet evaluated into host variables, text colour and background for
+/// the SVGs it shows (see host_style.zig).
+pub const HostStyle = host_style.HostStyle;
 pub const ColorScheme = css.ColorScheme;
 pub const Limits = document.Limits;
 pub const ParseOptions = document.ParseOptions;
@@ -170,4 +174,5 @@ test {
     _ = @import("tests.zig");
     _ = @import("text.zig");
     _ = probe;
+    _ = host_style;
 }

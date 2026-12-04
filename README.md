@@ -43,6 +43,21 @@ Parse, build and draw are separate: re-theming or resizing rebuilds without re-p
 `diags` with its source location. COM must be initialised on the thread for `<image>`
 (WIC); everything else needs nothing beyond the system DLLs.
 
+### A host stylesheet
+
+A host can let a folder's CSS file style the SVGs it shows, as mdview does with
+`mdview.css`. `svg.HostStyle.evaluate` runs the sheets through qwire's CSS engine for one
+colour scheme and returns the `:root` custom properties (host variables an SVG reads with
+`var(--accent)`), the text colour (`currentColor`) and the background, from `:root`/`html` or
+`body`:
+
+```zig
+var host = try svg.HostStyle.evaluate(gpa, &.{.{ .name = "vecta.css", .bytes = css_bytes }}, .dark);
+defer host.deinit();
+var drawing = try doc.build(gpa, &ctx, .{ .theme = host.theme(.dark, text_color) });
+// host.background: what to paint behind the picture; host.issues: problems, by sheet
+```
+
 ### Thumbnails and previews
 
 For galleries of many SVGs, render on worker threads (one `svg.Renderer` per thread, one
