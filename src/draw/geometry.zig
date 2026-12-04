@@ -418,6 +418,59 @@ fn vectorAngle(ux: f32, uy: f32, vx: f32, vy: f32) f32 {
 
 const testing = std.testing;
 
+/// How content of one size is placed in a target rectangle (CSS object-fit; SVG
+/// preserveAspectRatio with xMidYMid).
+pub const Fit = enum {
+    /// Scaled uniformly to fit inside, centred (letterboxed): `meet`.
+    contain,
+    /// Scaled uniformly to cover the target, centred; the overflow is the caller's to clip:
+    /// `slice`.
+    cover,
+    /// Scaled to the target's width and height separately: `none`.
+    stretch,
+    /// Unscaled, centred.
+    center,
+};
+
+/// The transform that places content of `src_w` × `src_h` (for a Drawing: its `width` ×
+/// `height`) into `dst` with `fit`. Empty sizes give a transform that scales to nothing.
+pub fn fitTransform(src_w: f32, src_h: f32, dst: Rect, fit: Fit) Matrix {
+    if (!(src_w > 0 and src_h > 0)) return .{ .a = 0, .d = 0, .e = dst.x, .f = dst.y };
+    var sx = dst.w / src_w;
+    var sy = dst.h / src_h;
+    switch (fit) {
+        .contain => sx = @min(sx, sy),
+        .cover => sx = @max(sx, sy),
+        .stretch => {},
+        .center => sx = 1,
+    }
+    if (fit != .stretch) sy = sx;
+    return .{
+        .a = sx,
+        .d = sy,
+        .e = dst.x + (dst.w - src_w * sx) / 2,
+        .f = dst.y + (dst.h - src_h * sy) / 2,
+    };
+}
+
+test "fitTransform contains, covers, stretches and centres" {
+    const dst: Rect = .{ .x = 10, .y = 20, .w = 200, .h = 100 };
+    const c = fitTransform(50, 50, dst, .contain);
+    try std.testing.expectEqual(@as(f32, 2), c.a);
+    try std.testing.expectEqual(@as(f32, 60), c.e); // 10 + (200 - 100) / 2
+    try std.testing.expectEqual(@as(f32, 20), c.f);
+    const v = fitTransform(50, 50, dst, .cover);
+    try std.testing.expectEqual(@as(f32, 4), v.d);
+    try std.testing.expectEqual(@as(f32, -30), v.f); // 20 + (100 - 200) / 2
+    const s = fitTransform(50, 50, dst, .stretch);
+    try std.testing.expectEqual(@as(f32, 4), s.a);
+    try std.testing.expectEqual(@as(f32, 2), s.d);
+    const n = fitTransform(50, 50, dst, .center);
+    try std.testing.expectEqual(@as(f32, 1), n.a);
+    try std.testing.expectEqual(@as(f32, 85), n.e);
+    try std.testing.expectEqual(@as(f32, 0), fitTransform(0, 10, dst, .contain).a);
+}
+
 test "matrix composition and inverse" {
     const m = Matrix.translate(10, 0).pre(Matrix.scale(2, 2)); // scale, then translate
     const p = m.apply(.{ .x = 1, .y = 1 });
