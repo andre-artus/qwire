@@ -195,6 +195,30 @@ pub const Command = union(enum) {
     };
 };
 
+/// See `Drawing.cost`.
+pub const Cost = struct {
+    paths: u32,
+    glyphs: u64 = 0,
+    images: u32 = 0,
+    image_pixels: u64 = 0,
+    filters: u32 = 0,
+    /// Total filter-region area, in drawing units squared.
+    filter_area: f64 = 0,
+    /// The largest blur or morphology radius, in drawing units.
+    max_blur: f32 = 0,
+    masks: u32 = 0,
+    blends: u32 = 0,
+
+    /// Whether a fast `.draft` pass is worth drawing before the full one at `scale` (output
+    /// pixels per drawing unit): when filters or blends would make the full pass slow.
+    /// Plain drawings render quickly enough that two passes would cost more than they save.
+    pub fn draftWorthwhile(c: Cost, scale: f32) bool {
+        const k: f64 = scale;
+        return c.blends > 0 or c.filter_area * k * k > 256 * 256 or c.max_blur * scale > 8 or
+            (c.filters > 0 and c.paths > 2000);
+    }
+};
+
 pub const Drawing = struct {
     arena: std.heap.ArenaAllocator,
     /// The viewport the drawing was built for, in CSS px (DIPs).
@@ -283,6 +307,42 @@ pub const Drawing = struct {
     /// made per call, so a lost device needs nothing rebuilt here.
     pub fn draw(self: *Drawing, dc: *win.d2d.DeviceContext, transform: Matrix) player.Error!void {
         return player.play(self, dc, transform);
+    }
+
+    /// `draw` with a quality (`.draft` for fast previews) and limits on what it may cost.
+    pub fn drawWith(self: *Drawing, dc: *win.d2d.DeviceContext, transform: Matrix, options: player.Options) player.Error!void {
+        return player.playWith(self, dc, transform, options);
+    }
+
+    /// What drawing this costs, for a host deciding how to render it (a quick draft first,
+    /// a lower resolution, a worker thread). Counts the top-level commands; areas are in
+    /// the drawing's units squared, so multiply by the output scale squared for pixels.
+    pub fn cost(self: *const Drawing) Cost {
+        var c: Cost = .{ .paths = 0 };
+        for (self.commands.items) |cmd| switch (cmd) {
+            .fill, .stroke => c.paths += 1,
+            .glyphs => |gl| c.glyphs += self.runs.items[gl.run].glyphs.len,
+            .image => |im| {
+                const img = self.images.items[im.image];
+                c.images += 1;
+                c.image_pixels += @as(u64, img.width) * img.height;
+            },
+            .push_filter => |fg| {
+                const f = self.filters.items[fg.filter];
+                const k = fg.transform.meanScale();
+                c.filters += 1;
+                c.filter_area += @as(f64, f.region.w * k) * @as(f64, f.region.h * k);
+                for (f.primitives) |p| switch (p.op) {
+                    .blur => |bl| c.max_blur = @max(c.max_blur, @max(bl.sx, bl.sy) * k),
+                    .morphology => |m| c.max_blur = @max(c.max_blur, @max(m.rx, m.ry) * k),
+                    else => {},
+                };
+            },
+            .push_mask => c.masks += 1,
+            .push_blend => c.blends += 1,
+            else => {},
+        };
+        return c;
     }
 
     /// Records the drawing into a new command list on `dc`'s device, for fast replay with

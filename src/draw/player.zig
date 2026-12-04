@@ -6,8 +6,39 @@ const d2d = win.d2d;
 const dr = @import("drawing.zig");
 const g = @import("geometry.zig");
 const filter = @import("filter.zig");
+const diag = @import("diag");
 
-pub const Error = d2d.Error || error{OutOfMemory};
+pub const Error = d2d.Error || error{ OutOfMemory, DeadlineExceeded };
+
+/// How carefully to draw.
+pub const Quality = enum {
+    /// Everything as specified.
+    normal,
+    /// Fast and approximate, for previews such as a thumbnail's first pass: filter effects
+    /// are skipped (the filtered content is drawn as it is) and blend modes draw as normal.
+    /// Never fails where `normal` would succeed.
+    draft,
+};
+
+/// Caps on what one draw may cost; 0 means no cap.
+pub const Limits = struct {
+    /// A filter whose region covers more device pixels than this is drawn as in `draft`
+    /// (and reported).
+    max_filter_area_px: f64 = 0,
+    /// A filter with a blur (or morphology) radius larger than this, in device pixels, is
+    /// drawn as in `draft` (and reported).
+    max_blur_radius_px: f32 = 0,
+    /// Stop with `error.DeadlineExceeded` once drawing has taken this long. Checked between
+    /// commands, so one costly command can overrun it.
+    deadline_ns: u64 = 0,
+};
+
+pub const Options = struct {
+    quality: Quality = .normal,
+    limits: Limits = .{},
+    /// Where limits that were hit are reported.
+    diagnostics: ?*diag.Diagnostics = null,
+};
 
 /// Device-independent resources (geometries, stroke styles) for one factory. Kept in the
 /// Drawing so later draws reuse them; dropped if the drawing is drawn with another factory.
@@ -154,6 +185,9 @@ const State = struct {
     aux: *Aux = undefined,
     level: usize = 0,
     shared: *Shared,
+    opts: *const Options,
+    /// QueryPerformanceCounter tick to stop at (0: none).
+    deadline: i64 = 0,
     /// Cached last solid brush for `dc` (reused across consecutive same-colour draws).
     solid_brush: ?*d2d.Brush = null,
     solid_color: dr.Color = .{ .r = -1, .g = -1, .b = -1, .a = -1 },
@@ -162,6 +196,46 @@ const State = struct {
     /// SetTextRenderingParams calls, which force Direct2D to rebuild text state per call).
     outline_active: bool = false,
     params_dirty: bool = false,
+
+    fn checkDeadline(s: *const State) Error!void {
+        if (s.deadline == 0) return;
+        var now: i64 = 0;
+        _ = win.base.QueryPerformanceCounter(&now);
+        if (now >= s.deadline) return error.DeadlineExceeded;
+    }
+
+    /// Whether blended content and backdrop filters get their backdrop (not in draft).
+    fn needsBackdrop(s: *const State, from: usize, to: usize) bool {
+        return s.opts.quality == .normal and hasDirectBlend(s.d, s.cmds, from, to);
+    }
+
+    /// Whether to apply the filter, or draw its content as it is (draft, or over a limit).
+    fn filterAllowed(s: *const State, fg: dr.Command.FilterGroup) bool {
+        if (s.opts.quality == .draft) return false;
+        const lim = s.opts.limits;
+        if (lim.max_filter_area_px == 0 and lim.max_blur_radius_px == 0) return true;
+        const f = s.d.filters.items[fg.filter];
+        const k = fg.transform.then(s.base).meanScale();
+        if (lim.max_filter_area_px > 0) {
+            const area = @as(f64, f.region.w * k) * @as(f64, f.region.h * k);
+            if (area > lim.max_filter_area_px) {
+                diag.reportFallback(s.opts.diagnostics, .limit, .unknown, "filter region of {d:.0} device pixels is over the limit of {d:.0}", .{ area, lim.max_filter_area_px }, "drawn without the filter", .{});
+                return false;
+            }
+        }
+        if (lim.max_blur_radius_px > 0) for (f.primitives) |p| {
+            const r: f32 = switch (p.op) {
+                .blur => |b| @max(b.sx, b.sy),
+                .morphology => |m| @max(m.rx, m.ry),
+                else => continue,
+            } * k;
+            if (r > lim.max_blur_radius_px) {
+                diag.reportFallback(s.opts.diagnostics, .limit, .unknown, "filter radius of {d:.1} device pixels is over the limit of {d:.1}", .{ r, lim.max_blur_radius_px }, "drawn without the filter", .{});
+                return false;
+            }
+        };
+        return true;
+    }
 
     fn fork(s: *const State) State {
         var sub = s.*;
@@ -508,6 +582,10 @@ fn combine(factory: *d2d.Factory1, a: *d2d.Geometry, b: *d2d.Geometry, mode: u32
 }
 
 pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!void {
+    return playWith(d, dc, transform, .{});
+}
+
+pub fn playWith(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix, options: Options) Error!void {
     const factory = dc.factory();
     defer win.release(factory);
     const gpa = d.arena.child_allocator;
@@ -525,7 +603,15 @@ pub fn play(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!v
     defer aux.deinit();
     var shared: Shared = .{ .saved_params = saved_params };
     defer shared.deinit();
-    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .shared = &shared };
+    var s: State = .{ .d = d, .dc = dc, .factory = factory, .base = transform, .gpa = gpa, .cmds = d.commands.items, .shared = &shared, .opts = &options };
+    if (options.limits.deadline_ns > 0) {
+        var now: i64 = 0;
+        var freq: i64 = 0;
+        _ = win.base.QueryPerformanceCounter(&now);
+        _ = win.base.QueryPerformanceFrequency(&freq);
+        const ticks: f64 = @as(f64, @floatFromInt(options.limits.deadline_ns)) * @as(f64, @floatFromInt(freq)) / 1e9;
+        s.deadline = now + @as(i64, @intFromFloat(@min(ticks, 9e18)));
+    }
     defer {
         s.releaseSolidBrush();
         dc.setTransform(saved_transform);
@@ -824,7 +910,7 @@ fn playBlended(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error
             acc = try graph.blend(src.image(), back.image(), bl.mode);
         },
         .push_filter => |fg| {
-            if (depth > 0 or !s.d.filters.items[fg.filter].background) {
+            if (depth > 0 or !s.d.filters.items[fg.filter].background or !s.filterAllowed(fg)) {
                 depth += 1;
                 continue;
             }
@@ -865,146 +951,155 @@ fn playRange(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error!v
     const cmds = s.cmds;
     s.aux = aux;
     s.level = level;
-    if (hasDirectBlend(d, cmds, from, to)) return playBlended(s, from, to, aux, level);
+    if (s.needsBackdrop(from, to)) return playBlended(s, from, to, aux, level);
     var depth: u32 = 0;
     defer while (depth > 0) : (depth -= 1) dc.popLayer();
     var i = from;
-    while (i < to) : (i += 1) switch (cmds[i]) {
-        .fill => |f| {
-            const geo = try s.path(f.path);
-            const area: ?State.Area = if (needsArea(d, f.paint)) blk: {
-                const world = f.transform.then(s.base);
-                break :blk .{ .bounds = geo.bounds(toD2D(world)) catch .infinite, .world = world };
-            } else null;
-            const b = try s.brushFor(f.paint, f.opacity, .identity, area);
-            defer win.release(b);
-            s.setTransform(f.transform);
-            dc.fillGeometry(geo, b);
-        },
-        .stroke => |st| {
-            const stroke = d.strokes.items[st.stroke];
-            const style = try s.strokeStyle(st.stroke);
-            if (stroke.non_scaling) {
-                // Stroke in the drawing's coordinates: transform the geometry, not the pen.
-                const geo = try s.factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
-                defer win.release(geo);
-                const area: ?State.Area = if (needsArea(d, st.paint)) .{
-                    .bounds = geo.widenedBounds(stroke.width, style, toD2D(s.base)) catch .infinite,
-                    .world = s.base,
+    while (i < to) : (i += 1) {
+        try s.checkDeadline();
+        switch (cmds[i]) {
+            .fill => |f| {
+                const geo = try s.path(f.path);
+                const area: ?State.Area = if (needsArea(d, f.paint)) blk: {
+                    const world = f.transform.then(s.base);
+                    break :blk .{ .bounds = geo.bounds(toD2D(world)) catch .infinite, .world = world };
                 } else null;
-                const b = try s.brushFor(st.paint, st.opacity, st.transform, area);
+                const b = try s.brushFor(f.paint, f.opacity, .identity, area);
                 defer win.release(b);
-                s.setTransform(.identity);
-                dc.drawGeometry(geo, b, stroke.width, style);
-            } else {
-                const geo = try s.path(st.path);
-                const area: ?State.Area = if (needsArea(d, st.paint)) blk: {
-                    const world = st.transform.then(s.base);
-                    break :blk .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world };
+                s.setTransform(f.transform);
+                dc.fillGeometry(geo, b);
+            },
+            .stroke => |st| {
+                const stroke = d.strokes.items[st.stroke];
+                const style = try s.strokeStyle(st.stroke);
+                if (stroke.non_scaling) {
+                    // Stroke in the drawing's coordinates: transform the geometry, not the pen.
+                    const geo = try s.factory.createTransformedGeometry(try s.path(st.path), toD2D(st.transform));
+                    defer win.release(geo);
+                    const area: ?State.Area = if (needsArea(d, st.paint)) .{
+                        .bounds = geo.widenedBounds(stroke.width, style, toD2D(s.base)) catch .infinite,
+                        .world = s.base,
+                    } else null;
+                    const b = try s.brushFor(st.paint, st.opacity, st.transform, area);
+                    defer win.release(b);
+                    s.setTransform(.identity);
+                    dc.drawGeometry(geo, b, stroke.width, style);
+                } else {
+                    const geo = try s.path(st.path);
+                    const area: ?State.Area = if (needsArea(d, st.paint)) blk: {
+                        const world = st.transform.then(s.base);
+                        break :blk .{ .bounds = geo.widenedBounds(stroke.width, style, toD2D(world)) catch .infinite, .world = world };
+                    } else null;
+                    const b = try s.brushFor(st.paint, st.opacity, .identity, area);
+                    defer win.release(b);
+                    s.setTransform(st.transform);
+                    dc.drawGeometry(geo, b, stroke.width, style);
+                }
+            },
+            .glyphs => |gl| {
+                const run = d.runs.items[gl.run];
+                s.setTransform(gl.transform);
+                s.setOutline(gl.outline);
+                const glyph_run: d2d.GlyphRun = .{
+                    .font_face = d.faces.items[run.face],
+                    .font_em_size = run.em_size,
+                    .glyph_count = @intCast(run.glyphs.len),
+                    .glyph_indices = run.glyphs.ptr,
+                    .glyph_advances = run.advances.ptr,
+                    .glyph_offsets = if (run.offsets.len == 0) null else run.offsets.ptr,
+                    .is_sideways = @intFromBool(run.sideways),
+                    .bidi_level = @intFromBool(run.rtl),
+                };
+                const world = gl.transform.then(s.base);
+                const area: ?State.Area = if (needsArea(d, gl.paint)) .{
+                    .bounds = dc.glyphRunWorldBounds(pt(run.origin), &glyph_run) catch .infinite,
+                    .world = world,
                 } else null;
-                const b = try s.brushFor(st.paint, st.opacity, .identity, area);
+                const b = try s.brushFor(gl.paint, gl.opacity, .identity, area);
                 defer win.release(b);
-                s.setTransform(st.transform);
-                dc.drawGeometry(geo, b, stroke.width, style);
-            }
-        },
-        .glyphs => |gl| {
-            const run = d.runs.items[gl.run];
-            s.setTransform(gl.transform);
-            s.setOutline(gl.outline);
-            const glyph_run: d2d.GlyphRun = .{
-                .font_face = d.faces.items[run.face],
-                .font_em_size = run.em_size,
-                .glyph_count = @intCast(run.glyphs.len),
-                .glyph_indices = run.glyphs.ptr,
-                .glyph_advances = run.advances.ptr,
-                .glyph_offsets = if (run.offsets.len == 0) null else run.offsets.ptr,
-                .is_sideways = @intFromBool(run.sideways),
-                .bidi_level = @intFromBool(run.rtl),
-            };
-            const world = gl.transform.then(s.base);
-            const area: ?State.Area = if (needsArea(d, gl.paint)) .{
-                .bounds = dc.glyphRunWorldBounds(pt(run.origin), &glyph_run) catch .infinite,
-                .world = world,
-            } else null;
-            const b = try s.brushFor(gl.paint, gl.opacity, .identity, area);
-            defer win.release(b);
-            if (!try s.drawColorGlyphs(run.face, pt(run.origin), &glyph_run, b, gl.opacity, world))
-                dc.drawGlyphRun(pt(run.origin), &glyph_run, b);
-        },
-        .image => |im| {
-            const img = d.images.items[im.image];
-            if (img.width == 0 or img.height == 0) continue;
-            const bmp = try dc.createBitmapFrom(.{ .width = img.width, .height = img.height }, img.pixels, img.width * 4);
-            defer win.release(bmp);
-            s.setTransform(im.transform);
-            dc.drawBitmap(bmp, .{ .left = im.dest.x, .top = im.dest.y, .right = im.dest.right(), .bottom = im.dest.bottom() }, im.opacity, im.nearest);
-        },
-        .push => |grp| {
-            s.setTransform(grp.transform);
-            var params: d2d.LayerParameters1 = .{ .opacity = grp.opacity };
-            if (grp.clip) |c| {
-                const geo = try s.clip(c);
-                params.geometric_mask = geo;
-                params.content_bounds = geo.bounds(null) catch .infinite;
-            }
-            // A group is isolated: blended content in it blends with the group's own
-            // content only, so it's played as a group of its own.
-            const close = @min(matchingGroupPop(cmds, i), to);
-            if (hasDirectBlend(d, cmds, i + 1, close)) {
+                if (!try s.drawColorGlyphs(run.face, pt(run.origin), &glyph_run, b, gl.opacity, world))
+                    dc.drawGlyphRun(pt(run.origin), &glyph_run, b);
+            },
+            .image => |im| {
+                const img = d.images.items[im.image];
+                if (img.width == 0 or img.height == 0) continue;
+                const bmp = try dc.createBitmapFrom(.{ .width = img.width, .height = img.height }, img.pixels, img.width * 4);
+                defer win.release(bmp);
+                s.setTransform(im.transform);
+                dc.drawBitmap(bmp, .{ .left = im.dest.x, .top = im.dest.y, .right = im.dest.right(), .bottom = im.dest.bottom() }, im.opacity, im.nearest);
+            },
+            .push => |grp| {
+                s.setTransform(grp.transform);
+                var params: d2d.LayerParameters1 = .{ .opacity = grp.opacity };
+                if (grp.clip) |c| {
+                    const geo = try s.clip(c);
+                    params.geometric_mask = geo;
+                    params.content_bounds = geo.bounds(null) catch .infinite;
+                }
+                // A group is isolated: blended content in it blends with the group's own
+                // content only, so it's played as a group of its own.
+                const close = @min(matchingGroupPop(cmds, i), to);
+                if (s.needsBackdrop(i + 1, close)) {
+                    dc.pushLayer(params);
+                    defer dc.popLayer();
+                    defer i = close;
+                    try playRange(s, i + 1, close, aux, level);
+                    s.aux = aux;
+                    s.level = level;
+                    continue;
+                }
                 dc.pushLayer(params);
-                defer dc.popLayer();
+                depth += 1;
+            },
+            .pop => if (depth > 0) {
+                dc.popLayer();
+                depth -= 1;
+            },
+            .push_filter => |fg| {
+                const close = @min(matchingPop(cmds, i), to);
                 defer i = close;
-                try playRange(s, i + 1, close, aux, level);
-                s.aux = aux;
-                s.level = level;
-                continue;
-            }
-            dc.pushLayer(params);
-            depth += 1;
-        },
-        .pop => if (depth > 0) {
-            dc.popLayer();
-            depth -= 1;
-        },
-        .push_filter => |fg| {
-            const close = @min(matchingPop(cmds, i), to);
-            defer i = close;
-            const rec = try aux.get(dc, level) orelse {
-                // Nested too deep: draw the content unfiltered.
-                try playRange(s, i + 1, close, aux, level);
-                continue;
-            };
-            // (A filter using the backdrop is played by playBlended; here it has none.)
-            var run = try runFilter(s, rec, fg, i + 1, close, aux, level, null);
-            defer run.deinit();
-            dc.setTransform(toD2D(run.rest));
-            dc.drawImage(run.output);
-        },
-        .pop_filter => {},
-        .push_mask => |mg| {
-            const parts = maskParts(cmds, i);
-            const content_end = @min(parts[0], to);
-            const close = @min(parts[1], to);
-            defer i = close;
-            const rec = try aux.get(dc, level) orelse {
-                try playRange(s, i + 1, content_end, aux, level); // too deep: unmasked
-                continue;
-            };
-            const content = try recordRange(s, rec, i + 1, content_end, aux, level);
-            defer win.release(content);
-            const mask_list = try recordRange(s, rec, @min(content_end + 1, close), close, aux, level);
-            defer win.release(mask_list);
-            var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = mg.transform.then(s.base) };
-            defer graph.release();
-            const output = try graph.masked(content.image(), mask_list.image(), &d.masks.items[mg.mask]);
-            dc.setTransform(.identity);
-            dc.drawImage(output);
-        },
-        .mask_content, .pop_mask => {},
-        // Reached only when the blend can't be done (nesting too deep): normal blending.
-        .push_blend, .pop_blend => {},
-    };
+                if (!s.filterAllowed(fg)) {
+                    try playRange(s, i + 1, close, aux, level);
+                    s.aux = aux;
+                    s.level = level;
+                    continue;
+                }
+                const rec = try aux.get(dc, level) orelse {
+                    // Nested too deep: draw the content unfiltered.
+                    try playRange(s, i + 1, close, aux, level);
+                    continue;
+                };
+                // (A filter using the backdrop is played by playBlended; here it has none.)
+                var run = try runFilter(s, rec, fg, i + 1, close, aux, level, null);
+                defer run.deinit();
+                dc.setTransform(toD2D(run.rest));
+                dc.drawImage(run.output);
+            },
+            .pop_filter => {},
+            .push_mask => |mg| {
+                const parts = maskParts(cmds, i);
+                const content_end = @min(parts[0], to);
+                const close = @min(parts[1], to);
+                defer i = close;
+                const rec = try aux.get(dc, level) orelse {
+                    try playRange(s, i + 1, content_end, aux, level); // too deep: unmasked
+                    continue;
+                };
+                const content = try recordRange(s, rec, i + 1, content_end, aux, level);
+                defer win.release(content);
+                const mask_list = try recordRange(s, rec, @min(content_end + 1, close), close, aux, level);
+                defer win.release(mask_list);
+                var graph: filter.Graph = .{ .dc = dc, .gpa = s.gpa, .m = mg.transform.then(s.base) };
+                defer graph.release();
+                const output = try graph.masked(content.image(), mask_list.image(), &d.masks.items[mg.mask]);
+                dc.setTransform(.identity);
+                dc.drawImage(output);
+            },
+            .mask_content, .pop_mask => {},
+            // Reached only when the blend can't be done (nesting too deep): normal blending.
+            .push_blend, .pop_blend => {},
+        }
+    }
 }
 
 pub fn record(d: *dr.Drawing, dc: *d2d.DeviceContext, transform: g.Matrix) Error!*d2d.CommandList {

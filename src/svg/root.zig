@@ -40,6 +40,14 @@ pub const probeSize = probe.probeSize;
 pub const Resolver = render.Resolver;
 pub const GenericFamilies = font.GenericFamilies;
 pub const Pixmap = draw.Pixmap;
+pub const Renderer = draw.Renderer;
+/// Drawing quality (`.draft` for fast previews), limits and cost: see `draw`.
+pub const Quality = draw.Quality;
+pub const DrawOptions = draw.DrawOptions;
+pub const DrawLimits = draw.DrawLimits;
+pub const Cost = draw.Cost;
+pub const Fit = draw.Fit;
+pub const fitTransform = draw.fitTransform;
 
 /// Host-owned shared state: DirectWrite access, the font cache, the generic-family table.
 /// One per process is typical; safe to share between threads building different documents.
@@ -122,6 +130,9 @@ pub const RenderOptions = struct {
     resolver: ?Resolver = null,
     /// See BuildOptions.outline_text.
     outline_text: bool = false,
+    /// `.draft` skips filter effects and blend modes (a fast preview).
+    quality: Quality = .normal,
+    limits: DrawLimits = .{},
 };
 
 /// Parses nothing: builds `doc` and draws it into pixels on a WARP device (tests, CLIs).
@@ -142,7 +153,14 @@ pub fn renderToPixels(gpa: std.mem.Allocator, ctx: *Context, renderer: *draw.Ren
     defer drawing.deinit();
     const pw: u32 = @intFromFloat(@max(1, @ceil(w)));
     const ph: u32 = @intFromFloat(@max(1, @ceil(h)));
-    return renderer.render(gpa, &drawing, pw, ph, Matrix.scale(w / size[0], h / size[1]), options.background);
+    if (pw > 16384 or ph > 16384) return error.LimitExceeded;
+    const data = try gpa.alloc(u8, @as(usize, pw) * ph * 4);
+    errdefer gpa.free(data);
+    try renderer.renderInto(&drawing, data, @as(usize, pw) * 4, pw, ph, Matrix.scale(w / size[0], h / size[1]), .{
+        .background = options.background,
+        .draw = .{ .quality = options.quality, .limits = options.limits, .diagnostics = options.diagnostics },
+    });
+    return .{ .width = pw, .height = ph, .data = data };
 }
 
 test {

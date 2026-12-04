@@ -36,6 +36,11 @@ pub const filter = drawing.filter;
 pub const Filter = filter.Filter;
 
 pub const Renderer = warp.Renderer;
+pub const RenderOptions = warp.RenderOptions;
+pub const Quality = player.Quality;
+pub const DrawOptions = player.Options;
+pub const DrawLimits = player.Limits;
+pub const Cost = drawing.Cost;
 pub const Pixmap = warp.Pixmap;
 
 test {

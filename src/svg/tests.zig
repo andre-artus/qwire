@@ -728,3 +728,124 @@ test "filters: flood, offset, composite, blur and an empty filter" {
     try testing.expect(blurred[3] > 20 and blurred[3] < 200);
     try expectColor(.{ 0, 0, 0, 0 }, px(p, 17, 17)); // an empty filter hides the element
 }
+
+// ------------------------------------------------------------------ thumbnails: draft, limits, cost
+
+const flood_filter = head ++
+    "<filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='20'><feFlood flood-color='#00ff00'/><feComposite in2='SourceGraphic' operator='over'/></filter>" ++
+    "<rect x='5' y='5' width='10' height='10' fill='#ff0000' filter='url(#f)'/></svg>";
+
+fn buildDrawing(f: *Fixture, src: []const u8) !svg.Drawing {
+    var doc = try svg.Document.parse(testing.allocator, src, .{ .diagnostics = &f.diags });
+    defer doc.deinit();
+    return doc.build(testing.allocator, &f.ctx, .{ .viewport = doc.intrinsicSize(), .diagnostics = &f.diags });
+}
+
+fn renderWith(f: *Fixture, d: *svg.Drawing, opts: draw.DrawOptions) !svg.Pixmap {
+    const buf = try testing.allocator.alloc(u8, 20 * 20 * 4);
+    errdefer testing.allocator.free(buf);
+    try f.renderer.renderInto(d, buf, 20 * 4, 20, 20, .identity, .{ .draw = opts });
+    return .{ .width = 20, .height = 20, .data = buf };
+}
+
+test "draft quality skips filter effects; normal applies them" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var d = try buildDrawing(&f, flood_filter);
+    defer d.deinit();
+    var normal = try renderWith(&f, &d, .{});
+    defer normal.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(normal, 1, 1)); // the flood
+    try expectColor(.{ 0, 255, 0, 255 }, px(normal, 10, 10)); // the flood covers the source here
+    var draft = try renderWith(&f, &d, .{ .quality = .draft });
+    defer draft.deinit(testing.allocator);
+    try expectColor(.{ 0, 0, 0, 0 }, px(draft, 1, 1));
+    try expectColor(.{ 255, 0, 0, 255 }, px(draft, 10, 10)); // the content as it is
+}
+
+test "render limits draw over-limit filters as in draft, and report it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var d = try buildDrawing(&f, flood_filter);
+    defer d.deinit();
+    var diags: diag.Diagnostics = .init(testing.allocator);
+    defer diags.deinit();
+    var p = try renderWith(&f, &d, .{ .limits = .{ .max_filter_area_px = 100 }, .diagnostics = &diags });
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 255, 0, 0, 255 }, px(p, 10, 10));
+    try testing.expectEqual(@as(usize, 1), diags.items.items.len);
+    try testing.expectEqual(diag.Kind.limit, diags.items.items[0].kind);
+
+    var blur = try buildDrawing(&f, head ++ "<filter id='b'><feGaussianBlur stdDeviation='4'/></filter><rect x='5' y='5' width='10' height='10' fill='#ff0000' filter='url(#b)'/></svg>");
+    defer blur.deinit();
+    var q = try renderWith(&f, &blur, .{ .limits = .{ .max_blur_radius_px = 2 } });
+    defer q.deinit(testing.allocator);
+    try expectColor(.{ 255, 0, 0, 255 }, px(q, 5, 5)); // a sharp corner: not blurred
+    var r = try renderWith(&f, &blur, .{ .limits = .{ .max_blur_radius_px = 8 } });
+    defer r.deinit(testing.allocator);
+    try testing.expect(px(r, 5, 5)[3] < 200); // blurred
+}
+
+test "a deadline stops drawing with DeadlineExceeded" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var d = try buildDrawing(&f, flood_filter);
+    defer d.deinit();
+    try testing.expectError(error.DeadlineExceeded, renderWith(&f, &d, .{ .limits = .{ .deadline_ns = 1 } }));
+    // The renderer is still usable afterwards.
+    var p = try renderWith(&f, &d, .{});
+    defer p.deinit(testing.allocator);
+    try expectColor(.{ 0, 255, 0, 255 }, px(p, 1, 1));
+}
+
+test "renderInto keeps its bitmaps for same-size renders and honours the stride" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var d = try buildDrawing(&f, head ++ "<rect width='20' height='20' fill='#0000ff'/></svg>");
+    defer d.deinit();
+    const stride = 20 * 4 + 16;
+    const buf = try testing.allocator.alloc(u8, stride * 20);
+    defer testing.allocator.free(buf);
+    @memset(buf, 0xAB);
+    try f.renderer.renderInto(&d, buf, stride, 20, 20, .identity, .{});
+    const target = f.renderer.target;
+    try f.renderer.renderInto(&d, buf, stride, 20, 20, .identity, .{});
+    try testing.expectEqual(target, f.renderer.target);
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, buf[stride * 3 ..][0..4]); // BGRA blue
+    try testing.expectEqual(@as(u8, 0xAB), buf[20 * 4]); // the padding is untouched
+    try testing.expectError(error.LimitExceeded, f.renderer.renderInto(&d, buf[0..100], stride, 20, 20, .identity, .{}));
+}
+
+test "cost counts filters and says when a draft pass is worthwhile" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var d = try buildDrawing(&f, flood_filter);
+    defer d.deinit();
+    const c = d.cost();
+    try testing.expectEqual(@as(u32, 1), c.filters);
+    try testing.expectEqual(@as(f64, 400), c.filter_area);
+    try testing.expect(!c.draftWorthwhile(1)); // 20 x 20 px: cheap
+    try testing.expect(c.draftWorthwhile(20)); // 400 x 400 px of filter
+
+    var plain = try buildDrawing(&f, head ++ "<rect width='20' height='20'/></svg>");
+    defer plain.deinit();
+    try testing.expect(!plain.cost().draftWorthwhile(50));
+}
+
+test "probeSize agrees with intrinsicSize" {
+    const cases = [_][]const u8{
+        "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80'/>",
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 10'/>",
+        "<svg xmlns='http://www.w3.org/2000/svg' height='2cm' viewBox='0 0 3 1'/>",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='50%' viewBox='0 0 4 2'/>",
+        "<svg xmlns='http://www.w3.org/2000/svg'/>",
+    };
+    for (cases) |src| {
+        var doc = try svg.Document.parse(testing.allocator, src, .{});
+        defer doc.deinit();
+        const p = svg.probeSize(src).?;
+        const want = doc.intrinsicSize();
+        try testing.expectEqual(want[0], p.width);
+        try testing.expectEqual(want[1], p.height);
+    }
+}

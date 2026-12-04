@@ -141,6 +141,9 @@ pub fn narrow(gpa: std.mem.Allocator, s: []const u16) error{OutOfMemory}![]u8 {
 }
 
 // ---------------------------------------------------------------- kernel32 / ole32 / shlwapi
+/// A monotonic tick count and its frequency (ticks per second), for deadlines.
+pub extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) i32;
+pub extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) i32;
 pub extern "ole32" fn CoInitializeEx(reserved: ?*anyopaque, coinit: u32) callconv(.winapi) HRESULT;
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 pub extern "ole32" fn CoCreateInstance(clsid: *const GUID, outer: ?*anyopaque, ctx: u32, iid: *const GUID, out: *?*anyopaque) callconv(.winapi) HRESULT;
