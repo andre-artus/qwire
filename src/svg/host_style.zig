@@ -164,6 +164,10 @@ const Eval = struct {
             else
                 d.value;
             if (std.mem.eql(u8, d.name, "color-scheme")) {
+                if (!validScheme(toks)) {
+                    try ev.issue(.invalid_value, d.location, "invalid value for 'color-scheme' (normal, light, dark or only)", .{});
+                    continue;
+                }
                 ev.out.color_scheme = parseScheme(toks);
                 continue;
             }
@@ -224,6 +228,17 @@ fn parseColor(toks: []const Token, scheme: css.ColorScheme, current: ?Color) ?Co
         .rgba => |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a },
         .current_color => current orelse Color.black,
     };
+}
+
+/// `normal`, or any of `light`, `dark` and `only`.
+fn validScheme(toks: []const Token) bool {
+    var any = false;
+    for (toks) |t| {
+        if (t.kind == .whitespace) continue;
+        if (!(t.isIdent("normal") or t.isIdent("light") or t.isIdent("dark") or t.isIdent("only"))) return false;
+        any = true;
+    }
+    return any;
 }
 
 fn parseScheme(toks: []const Token) ?css.ColorScheme {
@@ -342,9 +357,10 @@ test "a later sheet overrides an earlier one" {
 }
 
 test "bad values are reported and skipped; other properties are ignored" {
-    var s = try HostStyle.evaluate(testing.allocator, &.{.{ .name = "bad.css", .bytes = "body { color: var(--nope); background: notacolor; display: flex; }" }}, .light);
+    var s = try HostStyle.evaluate(testing.allocator, &.{.{ .name = "bad.css", .bytes = "body { color: var(--nope); background: notacolor; display: flex; color-scheme: sideways; }" }}, .light);
     defer s.deinit();
-    try testing.expectEqual(@as(usize, 2), s.issues.len);
+    try testing.expectEqual(@as(usize, 3), s.issues.len);
+    try testing.expectEqual(@as(?css.ColorScheme, null), s.color_scheme);
     try testing.expectEqual(diag.Kind.invalid_value, s.issues[0].kind);
     try testing.expectEqual(@as(usize, 0), s.issues[0].source);
     try testing.expectEqual(@as(?Color, null), s.color);
