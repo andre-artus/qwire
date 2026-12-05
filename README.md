@@ -56,6 +56,7 @@ var host = try svg.HostStyle.evaluate(gpa, &.{.{ .name = "vecta.css", .bytes = c
 defer host.deinit();
 var drawing = try doc.build(gpa, &ctx, .{ .theme = host.theme(.dark, text_color) });
 // host.background: what to paint behind the picture; host.issues: problems, by sheet
+// (unusable values are reported there and skipped; show them to the user)
 ```
 
 ### Thumbnails and previews
@@ -174,7 +175,7 @@ combinators, `:first-child`, `:last-child`, `:nth-child()`, `:not()`...), specif
 `!important`, `@media` (`prefers-color-scheme`, width/height, range syntax), `var()` with
 fallbacks, colours (named, hex, `rgb()`/`hsl()` in both syntaxes, `light-dark()`).
 
-**Milestone 3 (SVG): done (tiers 1–2, integrated in `mdview`).**
+**Milestone 3 (SVG): done (tiers 1–2, integrated in `mdview`, and in the `vecta` SVG viewer through lattice's `lattice_svg` module).**
 
 | Area | Done | Not yet (reported when met) |
 |---|---|---|

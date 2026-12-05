@@ -20,7 +20,7 @@ This page states the design principles that govern `qwire` itself.
   TeX and OpenType `MATH` table layout semantics (comparing against LuaLaTeX `unicode-math` and KaTeX).
 - **Fall back to draw something, and always report it.** Every unsupported element, unknown LaTeX command,
   ignored CSS property, approximation, or font/glyph substitution is recorded in `qdiag.Diagnostics` with its
-  kind, source location, cause, and fallback taken. Host applications (such as `mdview`) decide how to surface
+  kind, source location, cause, and fallback taken. Host applications (such as `mdview`, and `vecta` through lattice's `SvgView`) decide how to surface
   those diagnostics to the user.
 - **No guessing at intent:** unknown commands or unimplemented features are reported rather than silently
   approximated.
