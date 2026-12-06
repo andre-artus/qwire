@@ -849,3 +849,80 @@ test "probeSize agrees with intrinsicSize" {
         try testing.expectEqual(want[1], p.height);
     }
 }
+
+test "Batch D: backdrop filter limit no infinite recursion, font OOB, convolve/morphology limits, same-element color-scheme, use DAG bbox" {
+    var f = try Fixture.init();
+    defer f.deinit();
+
+    // 1. Backdrop filter rejected by max_filter_area_px must not recurse infinitely between playRange and playBlended.
+    const bg_filter = head ++
+        \\<defs><filter id='bf' x='0' y='0' width='20' height='20' filterUnits='userSpaceOnUse'>
+        \\<feGaussianBlur in='BackgroundImage' stdDeviation='2'/>
+        \\</filter></defs>
+        \\<rect width='20' height='20' fill='#ff0000'/>
+        \\<rect width='20' height='20' fill='#00ff00' filter='url(#bf)'/>
+        \\</svg>
+    ;
+    var d_bg = try buildDrawing(&f, bg_filter);
+    defer d_bg.deinit();
+    var buf: [20 * 20 * 4]u8 = undefined;
+    try f.renderer.renderInto(&d_bg, &buf, 20 * 4, 20, 20, .identity, .{
+        .draw = .{ .limits = .{ .max_filter_area_px = 10 } },
+    });
+
+    // 2. Malformed `font: 12px /` and extreme feConvolveMatrix / feMorphology must not panic.
+    const edge_svg = head ++
+        \\<defs>
+        \\  <filter id='c1'><feConvolveMatrix order='1e20 1' kernelMatrix='1'/></filter>
+        \\  <filter id='c2'><feConvolveMatrix order='100000 100000' kernelMatrix='1'/></filter>
+        \\  <filter id='m1'><feMorphology operator='dilate' radius='100000'/></filter>
+        \\</defs>
+        \\<text x='2' y='12' style='font: 12px /'>hi</text>
+        \\<rect width='10' height='10' fill='red' filter='url(#c1)'/>
+        \\<rect width='10' height='10' fill='red' filter='url(#c2)'/>
+        \\<rect width='10' height='10' fill='blue' filter='url(#m1)'/>
+        \\</svg>
+    ;
+    var d_edge = try buildDrawing(&f, edge_svg);
+    defer d_edge.deinit();
+    try f.renderer.renderInto(&d_edge, &buf, 20 * 4, 20, 20, .identity, .{});
+
+    // 3. `color: light-dark(...)` with `color-scheme: dark` on the same element resolves the dark branch.
+    const cs_svg = head ++
+        \\<rect width='20' height='20' fill='currentColor' style='color: light-dark(#000000, #ffffff); color-scheme: dark'/>
+        \\</svg>
+    ;
+    var d_cs = try buildDrawing(&f, cs_svg);
+    defer d_cs.deinit();
+    try f.renderer.renderInto(&d_cs, &buf, 20 * 4, 20, 20, .identity, .{});
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, buf[0..4]);
+
+    // 4. Exponential <use> DAG with url() paint (triggers bboxOf) is bounded by max_use_instances.
+    const dag_svg = head ++
+        \\<defs>
+        \\  <linearGradient id='g'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>
+        \\  <g id='u0'><rect width='1' height='1'/></g>
+        \\  <g id='u1'><use href='#u0'/><use href='#u0'/></g>
+        \\  <g id='u2'><use href='#u1'/><use href='#u1'/></g>
+        \\  <g id='u3'><use href='#u2'/><use href='#u2'/></g>
+        \\  <g id='u4'><use href='#u3'/><use href='#u3'/></g>
+        \\  <g id='u5'><use href='#u4'/><use href='#u4'/></g>
+        \\  <g id='u6'><use href='#u5'/><use href='#u5'/></g>
+        \\  <g id='u7'><use href='#u6'/><use href='#u6'/></g>
+        \\  <g id='u8'><use href='#u7'/><use href='#u7'/></g>
+        \\  <g id='u9'><use href='#u8'/><use href='#u8'/></g>
+        \\  <g id='u10'><use href='#u9'/><use href='#u9'/></g>
+        \\</defs>
+        \\<use href='#u10' fill='url(#g)'/>
+        \\</svg>
+    ;
+    var dag_doc = try svg.Document.parse(testing.allocator, dag_svg, .{ .limits = .{ .max_use_instances = 64 } });
+    defer dag_doc.deinit();
+    var dag_draw = try dag_doc.build(testing.allocator, &f.ctx, .{});
+    defer dag_draw.deinit();
+
+    // 5. Huge intrinsic dimensions return LimitExceeded without `@intFromFloat` panic.
+    var huge_doc = try svg.Document.parse(testing.allocator, "<svg xmlns='http://www.w3.org/2000/svg' width='1e20' height='10'/>", .{});
+    defer huge_doc.deinit();
+    try testing.expectError(error.LimitExceeded, svg.renderToPixels(testing.allocator, &f.ctx, &f.renderer, &huge_doc, .{}));
+}

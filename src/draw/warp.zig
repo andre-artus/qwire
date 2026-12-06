@@ -90,13 +90,18 @@ pub const Renderer = struct {
         const row = @as(usize, width) * 4;
         if (stride < row or out.len < stride * (height - 1) + row) return error.LimitExceeded;
         const size: d2d.SizeU = .{ .width = width, .height = height };
-        if (self.target == null or self.size.width != width or self.size.height != height) {
+        // Recreate whenever either bitmap is missing (e.g. after a partial resize failure) so `readback.?` cannot panic.
+        if (self.target == null or self.readback == null or self.size.width != width or self.size.height != height) {
             if (self.target) |t| win.release(t);
             if (self.readback) |r| win.release(r);
             self.target = null;
             self.readback = null;
-            self.target = try self.dc.createBitmap(size, .{ .options = d2d.BITMAP_OPTIONS_TARGET });
-            self.readback = try self.dc.createBitmap(size, .{ .options = d2d.BITMAP_OPTIONS_CPU_READ | d2d.BITMAP_OPTIONS_CANNOT_DRAW });
+            self.size = .{ .width = 0, .height = 0 };
+            const new_target = try self.dc.createBitmap(size, .{ .options = d2d.BITMAP_OPTIONS_TARGET });
+            errdefer win.release(new_target);
+            const new_readback = try self.dc.createBitmap(size, .{ .options = d2d.BITMAP_OPTIONS_CPU_READ | d2d.BITMAP_OPTIONS_CANNOT_DRAW });
+            self.target = new_target;
+            self.readback = new_readback;
             self.size = size;
         }
         const target = self.target.?;

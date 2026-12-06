@@ -507,6 +507,8 @@ fn appendFunction(b: *Builder, prims: *std.ArrayList(F.Primitive), region: *Rect
                     },
                     else => return false,
                 };
+                // Reject non-finite angles so `@sin`/`@cos` in `hueRotateMatrix` do not emit NaNs.
+                if (!std.math.isFinite(deg)) return false;
             }
             try add(prims, a, region.*, linear, current, .{ .color_matrix = .{ .in = current.*, .m = hueRotateMatrix(deg) } });
         },
@@ -697,18 +699,22 @@ fn primitive(c: *Ctx, el: u32) build_mod.Error!Parsed {
         },
         .feConvolveMatrix => {
             const order = c.pair(el, "order", 3) orelse return .invalid;
-            if (order[0] < 1 or order[1] < 1 or order[0] != @floor(order[0]) or order[1] != @floor(order[1])) return .invalid;
+            // Bound order to finite positive integers and check product in u64 to prevent `@intFromFloat` / u32 multiply panics.
+            if (!std.math.isFinite(order[0]) or !std.math.isFinite(order[1]) or
+                order[0] < 1 or order[1] < 1 or order[0] > 1_000_000 or order[1] > 1_000_000 or
+                order[0] != @floor(order[0]) or order[1] != @floor(order[1])) return .invalid;
             const ox: u32 = @intFromFloat(order[0]);
             const oy: u32 = @intFromFloat(order[1]);
             const kernel = (try attrs.parseNumberList(c.a(), b.doc.attr(el, "kernelMatrix") orelse "")) orelse return .invalid;
-            if (kernel.len != ox * oy) return .invalid;
+            if (@as(u64, ox) * oy != kernel.len) return .invalid;
             var sum: f32 = 0;
             for (kernel) |k| sum += k;
             var divisor = c.num(el, "divisor", if (sum == 0) 1 else sum);
             if (divisor == 0) divisor = 1;
             const tx = c.num(el, "targetX", @floor(@as(f32, @floatFromInt(ox)) / 2));
             const ty = c.num(el, "targetY", @floor(@as(f32, @floatFromInt(oy)) / 2));
-            if (tx < 0 or ty < 0 or tx >= @as(f32, @floatFromInt(ox)) or ty >= @as(f32, @floatFromInt(oy))) return .invalid;
+            if (!std.math.isFinite(tx) or !std.math.isFinite(ty) or tx < 0 or ty < 0 or
+                tx >= @as(f32, @floatFromInt(ox)) or ty >= @as(f32, @floatFromInt(oy))) return .invalid;
             const edge = attrs.trim(b.doc.attr(el, "edgeMode") orelse "duplicate");
             try c.add(el, region, lin, .{ .convolve = .{
                 .in = c.input(el, "in"),

@@ -41,9 +41,11 @@ pub const Nth = struct {
     b: i32,
     pub fn matches(n: Nth, index: i32) bool {
         // index is 1-based; is there k >= 0 with a·k + b = index?
+        // Compute in i64 so `index - minInt(i32)` and `minInt(i32) / -1` cannot overflow i32.
         if (n.a == 0) return index == n.b;
-        const diff = index - n.b;
-        return @rem(diff, n.a) == 0 and @divTrunc(diff, n.a) >= 0;
+        const diff: i64 = @as(i64, index) - @as(i64, n.b);
+        const a64: i64 = n.a;
+        return @rem(diff, a64) == 0 and @divTrunc(diff, a64) >= 0;
     }
 };
 
@@ -88,12 +90,15 @@ pub fn parseList(arena: std.mem.Allocator, src: []const u8, tokens: []const Toke
     return p.list(tokens.len);
 }
 
+const max_selector_depth: u32 = 64;
+
 const Parser = struct {
     arena: std.mem.Allocator,
     src: []const u8,
     tokens: []const Token,
     i: usize = 0,
     failure: *Failure,
+    depth: u32 = 0,
 
     fn fail(p: *Parser, comptime e: ParseError, msg: []const u8) ParseError {
         p.failure.* = .{ .message = msg, .offset = if (p.i < p.tokens.len) p.tokens[p.i].offset else if (p.tokens.len > 0) p.tokens[p.tokens.len - 1].offset else 0 };
@@ -307,7 +312,9 @@ const Parser = struct {
                 return if (t.isFunction("nth-child")) .{ .nth_child = nth } else .{ .nth_last_child = nth };
             }
             if (t.isFunction("not")) {
-                var sub: Parser = .{ .arena = p.arena, .src = p.src, .tokens = p.tokens, .i = p.i + 1, .failure = p.failure };
+                // Cap `:not(...)` nesting depth to prevent stack overflow on pathological selectors.
+                if (p.depth >= max_selector_depth) return p.fail(error.InvalidSelector, "selector nesting too deep");
+                var sub: Parser = .{ .arena = p.arena, .src = p.src, .tokens = p.tokens, .i = p.i + 1, .failure = p.failure, .depth = p.depth + 1 };
                 const inner = try sub.list(close);
                 // Specificity of :not() is that of its most specific argument.
                 var best: u32 = 0;

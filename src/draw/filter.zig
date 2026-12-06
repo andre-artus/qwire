@@ -372,13 +372,16 @@ pub const Graph = struct {
                     const in = try ctx.get(o.in);
                     const rx = o.rx * self.scaleX();
                     const ry = o.ry * self.scaleY();
-                    if (!(rx > 0) or !(ry > 0)) break :blk in;
+                    if (!std.math.isFinite(rx) or !std.math.isFinite(ry) or !(rx > 0) or !(ry > 0)) break :blk in;
                     // Direct2D's kernel is at most 100 pixels wide: larger ones are made of
-                    // passes (kernels of w1 and w2 make one of w1 + w2 - 1). Beyond the
-                    // region's size a larger radius changes nothing.
+                    // passes (kernels of w1 and w2 make one of w1 + w2 - 1). Clamp both axes
+                    // to a finite cap to prevent `@intFromFloat` panics and unbounded COM chains.
                     const r = p.region.transform(self.m);
-                    var ext_x: u32 = @intFromFloat(@min(@round(rx * 2), @ceil(r.w * 2) + 2));
-                    var ext_y: u32 = @intFromFloat(@min(@round(ry * 2), @ceil(r.h * 2) + 2));
+                    const cap_x = if (std.math.isFinite(r.w) and r.w >= 0) @ceil(r.w * 2) + 2 else @as(f32, 4096);
+                    const cap_y = if (std.math.isFinite(r.h) and r.h >= 0) @ceil(r.h * 2) + 2 else @as(f32, 4096);
+                    var ext_x: u32 = @intFromFloat(std.math.clamp(@min(@round(rx * 2), cap_x), 0, 4096));
+                    var ext_y: u32 = @intFromFloat(std.math.clamp(@min(@round(ry * 2), cap_y), 0, 4096));
+                    if (ext_x == 0 and ext_y == 0) break :blk in;
                     var cur = in;
                     while (true) {
                         const wx = @min(ext_x, 98);
@@ -415,10 +418,13 @@ pub const Graph = struct {
                     const r = p.region.transform(self.m);
                     const sx = self.scaleX();
                     const sy = self.scaleY();
+                    // Guard singular transforms (`sx == 0` / `sy == 0`) so `o.fx / sx` does not pass Inf/NaN to Direct2D.
+                    const fx = if (sx > 0 and std.math.isFinite(o.fx / sx)) o.fx / sx else 0;
+                    const fy = if (sy > 0 and std.math.isFinite(o.fy / sy)) o.fy / sy else 0;
                     const e = try self.effect(&d2d.CLSID.Turbulence);
                     try e.set(0, d2d.Vector2{ .x = r.x - self.m.e, .y = r.y - self.m.f });
                     try e.set(1, d2d.Vector2{ .x = @max(1, r.w), .y = @max(1, r.h) });
-                    try e.set(2, d2d.Vector2{ .x = o.fx / sx, .y = o.fy / sy });
+                    try e.set(2, d2d.Vector2{ .x = fx, .y = fy });
                     try e.set(3, @max(1, o.octaves));
                     try e.set(4, o.seed);
                     try e.set(5, @as(u32, if (o.fractal) 0 else 1));

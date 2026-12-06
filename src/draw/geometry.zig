@@ -341,37 +341,56 @@ pub const PathBuilder = struct {
         if (rx == 0 or ry == 0) return self.lineTo(gpa, p);
 
         const phi = std.math.degreesToRadians(@mod(x_rotation, 360));
-        const cos_phi = @cos(phi);
-        const sin_phi = @sin(phi);
-        // Step 1: (x1', y1').
-        const dx2 = (p0.x - p.x) / 2;
-        const dy2 = (p0.y - p.y) / 2;
-        const x1p = cos_phi * dx2 + sin_phi * dy2;
-        const y1p = -sin_phi * dx2 + cos_phi * dy2;
+        const cos_phi: f32 = @cos(phi);
+        const sin_phi: f32 = @sin(phi);
+        const cos_phi64: f64 = cos_phi;
+        const sin_phi64: f64 = sin_phi;
+        // Step 1: (x1', y1') — compute in f64 to avoid f32 underflow/overflow on extreme radii.
+        const dx2: f64 = (@as(f64, p0.x) - @as(f64, p.x)) / 2.0;
+        const dy2: f64 = (@as(f64, p0.y) - @as(f64, p.y)) / 2.0;
+        const x1p: f64 = cos_phi64 * dx2 + sin_phi64 * dy2;
+        const y1p: f64 = -sin_phi64 * dx2 + cos_phi64 * dy2;
+        var rx64: f64 = rx;
+        var ry64: f64 = ry;
         // Correct out-of-range radii (B.2.5 step 3).
-        const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-        if (lambda > 1) {
+        const lambda = (x1p * x1p) / (rx64 * rx64) + (y1p * y1p) / (ry64 * ry64);
+        if (!std.math.isFinite(lambda)) return self.lineTo(gpa, p);
+        if (lambda > 1.0) {
             const s = @sqrt(lambda);
-            rx *= s;
-            ry *= s;
+            rx64 *= s;
+            ry64 *= s;
         }
         // Step 2: centre (cx', cy').
-        const num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
-        const den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
-        var coef: f32 = if (den == 0) 0 else @sqrt(@max(0, num / den));
+        const rx2 = rx64 * rx64;
+        const ry2 = ry64 * ry64;
+        const x1p2 = x1p * x1p;
+        const y1p2 = y1p * y1p;
+        const num = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2;
+        const den = rx2 * y1p2 + ry2 * x1p2;
+        var coef: f64 = if (den == 0 or !std.math.isFinite(num / den)) 0 else @sqrt(@max(0.0, num / den));
         if (large_arc == sweep) coef = -coef;
-        const cxp = coef * (rx * y1p / ry);
-        const cyp = coef * -(ry * x1p / rx);
+        const cxp = coef * (rx64 * y1p / ry64);
+        const cyp = coef * -(ry64 * x1p / rx64);
         // Step 3: centre (cx, cy).
-        const cx = cos_phi * cxp - sin_phi * cyp + (p0.x + p.x) / 2;
-        const cy = sin_phi * cxp + cos_phi * cyp + (p0.y + p.y) / 2;
+        const cx: f32 = @floatCast(cos_phi64 * cxp - sin_phi64 * cyp + (@as(f64, p0.x) + @as(f64, p.x)) / 2.0);
+        const cy: f32 = @floatCast(sin_phi64 * cxp + cos_phi64 * cyp + (@as(f64, p0.y) + @as(f64, p.y)) / 2.0);
         // Step 4: angles.
-        const theta1 = vectorAngle(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
-        var dtheta = vectorAngle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+        const ux: f32 = @floatCast((x1p - cxp) / rx64);
+        const uy: f32 = @floatCast((y1p - cyp) / ry64);
+        const vx: f32 = @floatCast((-x1p - cxp) / rx64);
+        const vy: f32 = @floatCast((-y1p - cyp) / ry64);
+        const theta1 = vectorAngle(1, 0, ux, uy);
+        var dtheta = vectorAngle(ux, uy, vx, vy);
+        if (!std.math.isFinite(theta1) or !std.math.isFinite(dtheta)) return self.lineTo(gpa, p);
         if (!sweep and dtheta > 0) dtheta -= 2 * std.math.pi;
         if (sweep and dtheta < 0) dtheta += 2 * std.math.pi;
+        rx = @floatCast(rx64);
+        ry = @floatCast(ry64);
+        if (!std.math.isFinite(rx) or !std.math.isFinite(ry) or !std.math.isFinite(cx) or !std.math.isFinite(cy)) {
+            return self.lineTo(gpa, p);
+        }
 
-        const segments: usize = @intFromFloat(@max(1, @ceil(@abs(dtheta) / (@as(f32, std.math.pi) / 2) - 0.001)));
+        const segments: usize = @intFromFloat(@max(1, @min(16, @ceil(@abs(dtheta) / (@as(f32, std.math.pi) / 2) - 0.001))));
         const delta = dtheta / @as(f32, @floatFromInt(segments));
         const k = 4.0 / 3.0 * @tan(delta / 4);
         var t = theta1;

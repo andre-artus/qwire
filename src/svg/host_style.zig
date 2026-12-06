@@ -150,11 +150,30 @@ const Eval = struct {
 
     fn apply(ev: *Eval, el: u32, vars: *const css.Variables) error{OutOfMemory}!void {
         try css.cascade.collect(ev.gpa, ev.rules, DocTree{}, el, &.{}, &ev.scratch);
+        // Apply `color-scheme` first so `light-dark(...)` in `color`/`background` on the same element
+        // (and subsequent `body` declarations) sees the declared scheme.
+        for (ev.scratch.items) |ap| {
+            const d = ap.declaration;
+            if (!std.mem.eql(u8, d.name, "color-scheme")) continue;
+            const toks = if (css.cascade.hasVar(d.value))
+                (try css.cascade.substitute(ev.a, d.value, vars, .{})) orelse {
+                    try ev.issue(.invalid_value, d.location, "unresolved var() in '{s}'", .{d.name});
+                    continue;
+                }
+            else
+                d.value;
+            if (!validScheme(toks)) {
+                try ev.issue(.invalid_value, d.location, "invalid value for 'color-scheme' (normal, light, dark or only)", .{});
+                continue;
+            }
+            ev.out.color_scheme = parseScheme(toks);
+        }
+        const effective_scheme = ev.out.color_scheme orelse ev.scheme;
         for (ev.scratch.items) |ap| {
             const d = ap.declaration;
             if (d.isCustom()) continue;
             const known = std.mem.eql(u8, d.name, "color") or std.mem.eql(u8, d.name, "background-color") or
-                std.mem.eql(u8, d.name, "background") or std.mem.eql(u8, d.name, "color-scheme");
+                std.mem.eql(u8, d.name, "background");
             if (!known) continue; // the host's own page properties: not ours to judge
             const toks = if (css.cascade.hasVar(d.value))
                 (try css.cascade.substitute(ev.a, d.value, vars, .{})) orelse {
@@ -163,15 +182,7 @@ const Eval = struct {
                 }
             else
                 d.value;
-            if (std.mem.eql(u8, d.name, "color-scheme")) {
-                if (!validScheme(toks)) {
-                    try ev.issue(.invalid_value, d.location, "invalid value for 'color-scheme' (normal, light, dark or only)", .{});
-                    continue;
-                }
-                ev.out.color_scheme = parseScheme(toks);
-                continue;
-            }
-            const c = parseColor(toks, ev.scheme, ev.out.color) orelse {
+            const c = parseColor(toks, effective_scheme, ev.out.color) orelse {
                 try ev.issue(.invalid_value, d.location, "invalid colour for '{s}'", .{d.name});
                 continue;
             };
@@ -257,6 +268,17 @@ fn parseScheme(toks: []const Token) ?css.ColorScheme {
 fn serializeTokens(a: std.mem.Allocator, toks: []const Token) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var buf: [64]u8 = undefined;
+    // Escape quotes and backslashes inside string/url tokens and preserve url()/bracket/punctuation tokens.
+    const appendQuoted = struct {
+        fn f(alloc: std.mem.Allocator, dst: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
+            try dst.append(alloc, '"');
+            for (text) |ch| {
+                if (ch == '"' or ch == '\\') try dst.append(alloc, '\\');
+                try dst.append(alloc, ch);
+            }
+            try dst.append(alloc, '"');
+        }
+    }.f;
     for (toks) |t| switch (t.kind) {
         .whitespace => try out.append(a, ' '),
         .ident => try out.appendSlice(a, t.text),
@@ -264,10 +286,11 @@ fn serializeTokens(a: std.mem.Allocator, toks: []const Token) error{OutOfMemory}
             try out.append(a, '#');
             try out.appendSlice(a, t.text);
         },
-        .string => {
-            try out.append(a, '"');
-            try out.appendSlice(a, t.text);
-            try out.append(a, '"');
+        .string => try appendQuoted(a, &out, t.text),
+        .url => {
+            try out.appendSlice(a, "url(");
+            try appendQuoted(a, &out, t.text);
+            try out.append(a, ')');
         },
         .number => try out.appendSlice(a, std.fmt.bufPrint(&buf, "{d}", .{t.number}) catch ""),
         .percentage => try out.appendSlice(a, std.fmt.bufPrint(&buf, "{d}%", .{t.number}) catch ""),
@@ -277,8 +300,14 @@ fn serializeTokens(a: std.mem.Allocator, toks: []const Token) error{OutOfMemory}
             try out.append(a, '(');
         },
         .comma => try out.append(a, ','),
+        .colon => try out.append(a, ':'),
+        .semicolon => try out.append(a, ';'),
         .lparen => try out.append(a, '('),
         .rparen => try out.append(a, ')'),
+        .lbracket => try out.append(a, '['),
+        .rbracket => try out.append(a, ']'),
+        .lbrace => try out.append(a, '{'),
+        .rbrace => try out.append(a, '}'),
         .delim => try out.appendSlice(a, t.text),
         else => {},
     };
@@ -372,4 +401,22 @@ test "no sources: nothing set" {
     defer s.deinit();
     try testing.expectEqual(@as(usize, 0), s.variables.len);
     try testing.expectEqual(Color.black, s.theme(.dark, Color.black).current_color);
+}
+
+test "Batch D: color-scheme applies to light-dark() on same element and serializeTokens preserves url/brackets/escapes" {
+    const css_src =
+        \\:root {
+        \\  --img: url("a\"b\\c.png");
+        \\  --arr: [foo: bar];
+        \\  color: light-dark(#111111, #eeeeee);
+        \\  color-scheme: dark;
+        \\}
+    ;
+    var s = try HostStyle.evaluate(testing.allocator, &.{.{ .name = "t.css", .bytes = css_src }}, .light);
+    defer s.deinit();
+    try testing.expectEqual(@as(?css.ColorScheme, .dark), s.color_scheme);
+    try testing.expect(s.color != null);
+    try testing.expect(s.color.?.r > 0.9); // picked #eeeeee (dark branch) even though declared before color-scheme
+    try testing.expectEqualStrings("url(\"a\\\"b\\\\c.png\")", variable(&s, "--img").?);
+    try testing.expectEqualStrings("[foo: bar]", variable(&s, "--arr").?);
 }

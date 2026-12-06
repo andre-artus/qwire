@@ -49,13 +49,17 @@ pub const Iter = struct {
 
 /// Parses a whole value as a colour. `light-dark(a, b)` resolves with `scheme`.
 pub fn parseColor(tokens: []const Token, scheme: ColorScheme) ?Color {
+    return parseColorDepth(tokens, scheme, 32);
+}
+
+fn parseColorDepth(tokens: []const Token, scheme: ColorScheme, depth: u32) ?Color {
     var it = nonWs(tokens);
-    const c = colorAt(&it, scheme) orelse return null;
+    const c = colorAt(&it, scheme, depth) orelse return null;
     if (!it.done()) return null;
     return c;
 }
 
-fn colorAt(it: *Iter, scheme: ColorScheme) ?Color {
+fn colorAt(it: *Iter, scheme: ColorScheme, depth: u32) ?Color {
     const t = it.next() orelse return null;
     switch (t.kind) {
         .hash => return if (parseHex(t.text)) |c| .{ .rgba = c } else null,
@@ -72,9 +76,11 @@ fn colorAt(it: *Iter, scheme: ColorScheme) ?Color {
             if (t.isFunction("rgb") or t.isFunction("rgba")) return if (rgbFn(args)) |c| .{ .rgba = c } else null;
             if (t.isFunction("hsl") or t.isFunction("hsla")) return if (hslFn(args)) |c| .{ .rgba = c } else null;
             if (t.isFunction("light-dark")) {
+                // Cap nested `light-dark(...)` recursion to prevent stack overflow.
+                if (depth == 0) return null;
                 const comma = topLevelComma(args) orelse return null;
                 const chosen = if (scheme == .dark) args[comma + 1 ..] else args[0..comma];
-                return parseColor(chosen, scheme);
+                return parseColorDepth(chosen, scheme, depth - 1);
             }
             return null;
         },
@@ -221,6 +227,8 @@ fn hslFn(args: []const Token) ?Rgba {
     }.f;
     const s = pct(c[1]) orelse return null;
     const l = pct(c[2]) orelse return null;
+    // Reject non-finite hue/sat/lightness (e.g. `@floatCast` overflow to +/-inf) before `@mod(h, 360)` produces NaN.
+    if (!std.math.isFinite(h) or !std.math.isFinite(s) or !std.math.isFinite(l)) return null;
     // CSS Color 4 §7.1 hslToRgb.
     const hue = @mod(h, 360);
     const k = struct {

@@ -828,8 +828,15 @@ pub const named_ops = std.StaticStringMap(NamedOp).initComptime(&[_]struct { []c
     .{ "sgn", .{ .text = "sgn" } },
 });
 
-/// Delimiter command name -> Unicode codepoint (0 for null delimiter `.`).
+/// Delimiter command/char name -> Unicode codepoint (0 for null delimiter `.`).
 pub fn delimiterCodepoint(name: []const u8) ?u21 {
+    return delimiterTokenCodepoint(false, name);
+}
+
+/// Resolves a delimiter token, distinguishing `\|` (command `"|"`, U+2016 double bar `‖`)
+/// from literal `|` (char `"|"`, single bar `|`).
+pub fn delimiterTokenCodepoint(is_cmd: bool, name: []const u8) ?u21 {
+    if (is_cmd and name.len == 1 and name[0] == '|') return 0x2016;
     if (name.len == 1) {
         return switch (name[0]) {
             '.' => 0,
@@ -841,9 +848,6 @@ pub fn delimiterCodepoint(name: []const u8) ?u21 {
         };
     }
     const map = std.StaticStringMap(u21).initComptime(.{
-        .{ "{", '{' },
-        .{ "}", '}' },
-        .{ "|", 0x2016 },
         .{ "lbrace", '{' },
         .{ "rbrace", '}' },
         .{ "lbrack", '[' },

@@ -92,6 +92,9 @@ const Parser = struct {
     tokens: []const Token,
     options: Options,
     rule_count: usize = 0,
+    media_depth: u32 = 0,
+
+    const max_media_depth: u32 = 64;
 
     fn location(p: *const Parser, offset: u32) diag.Location {
         var line = p.options.location.line;
@@ -162,8 +165,15 @@ const Parser = struct {
         }
         const close = p.blockEnd(pe, end);
         if (std.ascii.eqlIgnoreCase(name, "media")) {
+            // Cap nested `@media` depth to prevent stack overflow on adversarial stylesheets.
+            if (p.media_depth >= max_media_depth) {
+                p.report(.limit, p.tokens[at].offset, "@media nesting depth exceeds {d}", .{max_media_depth});
+                return error.LimitExceeded;
+            }
             const q = try media.parse(p.arena, trimWs(p.tokens[at + 1 .. pe]));
             for (q.unknown) |u| p.report(.unsupported, p.tokens[at].offset, "media feature or type '{s}' is not supported; the query doesn't match", .{u});
+            p.media_depth += 1;
+            defer p.media_depth -= 1;
             const inner = try p.ruleList(pe + 1, close, false);
             try rules.append(p.arena, .{ .media = .{ .query = q, .rules = inner } });
         } else {

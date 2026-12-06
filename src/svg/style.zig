@@ -395,11 +395,13 @@ pub const Styler = struct {
             .font => win[@backingInt(Property.font)] = p.src,
         };
 
-        // Properties other values depend on go first.
-        const first = [_]Property{ .color_scheme, .font, .font_size, .font_family, .font_weight, .font_style, .color };
-        for (first) |p| if (win[@backingInt(p)]) |src| try self.apply(&s, parent, p, src);
-        // Used colour scheme (CSS Color Adjust §2.1).
+        // Apply `color-scheme` and compute `s.scheme` before `.color` so `color: light-dark(...)`
+        // on the same element sees the element's own `color-scheme` (CSS Color Adjust §2.1).
+        if (win[@backingInt(Property.color_scheme)]) |src| try self.apply(&s, parent, .color_scheme, src);
         s.scheme = if (s.scheme_dark and (self.theme.color_scheme == .dark or !s.scheme_light)) .dark else .light;
+        // Properties other values depend on go next.
+        const first = [_]Property{ .color_scheme, .font, .font_size, .font_family, .font_weight, .font_style, .color };
+        for (first[1..]) |p| if (win[@backingInt(p)]) |src| try self.apply(&s, parent, p, src);
         for (win, 0..) |maybe, i| {
             const p: Property = @fromBackingInt(@intCast(i));
             if (std.mem.indexOfScalar(Property, &first, p) != null) continue;
@@ -686,13 +688,15 @@ pub const Styler = struct {
         if (i >= toks.len) return false;
         const size = fontSize(self, toks[i .. i + 1], parent) orelse return false;
         i += 1;
-        // Skip /line-height.
+        // Skip /line-height (bounds-check before advancing so `font: 12px /` cannot panic OOB).
         while (i < toks.len and toks[i].kind == .whitespace) i += 1;
         if (i < toks.len and toks[i].isDelim('/')) {
             i += 1;
             while (i < toks.len and toks[i].kind == .whitespace) i += 1;
+            if (i >= toks.len) return false;
             i += 1;
         }
+        if (i >= toks.len) return false;
         const fams = try fontFamilies(self.arena, toks[i..]) orelse return false;
         s.font_style = style;
         s.font_weight = weight;
@@ -1090,7 +1094,7 @@ fn cssTransform(t: []const Token) ?draw.Matrix {
             if (x.kind == .comma) continue;
             if (n == 6) return null;
             const v: f32 = @floatCast(x.number);
-            args[n] = switch (x.kind) {
+            const arg: f32 = switch (x.kind) {
                 .number => v,
                 .dimension => blk: {
                     if (std.ascii.eqlIgnoreCase(x.text, "px")) break :blk v;
@@ -1102,6 +1106,9 @@ fn cssTransform(t: []const Token) ?draw.Matrix {
                 },
                 else => return null,
             };
+            // Reject non-finite transform arguments (e.g. `@floatCast` overflow to +/-inf) instead of polluting the matrix with NaN.
+            if (!std.math.isFinite(arg)) return null;
+            args[n] = arg;
             n += 1;
         }
         const name = t[i].text;

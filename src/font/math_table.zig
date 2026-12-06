@@ -55,7 +55,8 @@ pub fn coverageIndex(data: []const u8, table_off: usize, gid: u16) ?u16 {
                     lo = mid + 1;
                 } else {
                     const start_idx = r16(data, rec + 4).?;
-                    return start_idx + (gid - start);
+                    // Checked u16 addition avoids overflow panic on malformed Coverage Format 2 tables.
+                    return std.math.add(u16, start_idx, gid - start) catch null;
                 }
             }
             return null;

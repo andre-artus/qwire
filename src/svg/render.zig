@@ -682,8 +682,9 @@ pub const Builder = struct {
         const has_h = b.doc.attr(el, "height") != null;
         var w = b.lengthAttr(el, "width", .x, s, iw);
         var h = b.lengthAttr(el, "height", .y, s, ih);
-        if (has_w and !has_h) h = w * ih / iw;
-        if (has_h and !has_w) w = h * iw / ih;
+        // Guard against zero intrinsic dimensions so `w * ih / iw` and `h * iw / ih` do not produce NaN/Inf.
+        if (has_w and !has_h) h = if (iw > 0) w * ih / iw else 0;
+        if (has_h and !has_w) w = if (ih > 0) h * iw / ih else 0;
         return .{ .x = b.lengthAttr(el, "x", .x, s, 0), .y = b.lengthAttr(el, "y", .y, s, 0), .w = w, .h = h };
     }
 
@@ -1385,6 +1386,8 @@ pub const Builder = struct {
     /// The bounding box of an element's geometry in its own user space (fill area, without
     /// its transform). Null for elements without geometry.
     pub fn bboxOf(b: *Builder, el: u32, s: *const Style) Error!?Rect {
+        // Respect cancellation during recursive bounding-box walks as well as rendering.
+        try b.checkCancel();
         const tag = b.doc.tag(el);
         if (tag.isShape()) {
             if (!try b.shapePath(el, s)) return null;
@@ -1405,6 +1408,9 @@ pub const Builder = struct {
             },
             .use => {
                 const target = b.doc.href(el) orelse return null;
+                // Enforce `max_use_instances` inside `bboxOf` so exponential `<use>` DAGs cannot hang before rendering.
+                b.use_instances += 1;
+                if (b.use_instances > b.doc.limits.max_use_instances) return null;
                 if (!try b.enter(target)) return null;
                 defer b.leave(target);
                 const ts = try b.styler.compute(target, s);

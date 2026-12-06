@@ -104,7 +104,8 @@ pub const Factory = extern struct {
         var w: u32 = 0;
         var h: u32 = 0;
         try check(src.vtbl.GetSize(src, &w, &h));
-        if (@as(u64, w) * h > max_pixels) return error.LimitExceeded;
+        // Reject zero dimensions and huge widths so `w * 4` cannot overflow u32 when `h == 0`.
+        if (w == 0 or h == 0 or @as(u64, w) * h > max_pixels or w > std.math.maxInt(u32) / 4) return error.LimitExceeded;
         const data = try gpa.alloc(u8, @as(usize, w) * h * 4);
         errdefer gpa.free(data);
         try check(src.vtbl.CopyPixels(src, null, w * 4, @intCast(data.len), data.ptr));

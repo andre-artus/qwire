@@ -253,8 +253,12 @@ pub fn renderToPixels(
     defer f.deinit();
     const s = render_opts.scale;
     const pad = render_opts.padding;
-    const pw: u32 = @intFromFloat(@max(1, @ceil(f.width * s + pad * 2)));
-    const ph: u32 = @intFromFloat(@max(1, @ceil((f.ascent + f.descent) * s + pad * 2)));
+    // Reject non-finite or oversized formula dimensions before `@intFromFloat` (e.g. `\hspace{nanem}` / `\rule{1e38em}{1em}`).
+    const wf = f.width * s + pad * 2;
+    const hf = (f.ascent + f.descent) * s + pad * 2;
+    if (!std.math.isFinite(wf) or !std.math.isFinite(hf) or wf > 16384 or hf > 16384) return error.LimitExceeded;
+    const pw: u32 = @intFromFloat(@max(1, @ceil(wf)));
+    const ph: u32 = @intFromFloat(@max(1, @ceil(hf)));
     const m = Matrix.scale(s, s).then(Matrix.translate(pad, pad));
     return renderer.render(gpa, &f.drawing, pw, ph, m, render_opts.background);
 }

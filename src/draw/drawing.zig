@@ -294,7 +294,9 @@ pub const Drawing = struct {
     /// Adds (AddRefs) a font face, or returns the index it already has.
     pub fn addFace(self: *Drawing, face: *win.dwrite.FontFace) !u32 {
         for (self.faces.items, 0..) |f, i| if (f == face) return @intCast(i);
-        try self.faces.append(self.allocator(), win.addRef(face));
+        // Reserve before AddRef so OOM cannot leak an extra COM reference.
+        try self.faces.ensureUnusedCapacity(self.allocator(), 1);
+        self.faces.appendAssumeCapacity(win.addRef(face));
         return @intCast(self.faces.items.len - 1);
     }
     pub fn add(self: *Drawing, c: Command) !void {

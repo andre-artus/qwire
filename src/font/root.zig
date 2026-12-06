@@ -225,6 +225,11 @@ pub const Fonts = struct {
         if (self.faces.get(key)) |v| return v;
         const a = self.arena.allocator();
         const face = try self.load(real, weight, style);
+        // Release COM refs if caching the newly loaded face fails with OOM.
+        errdefer if (face) |f| {
+            win.release(f.face);
+            win.release(f.font);
+        };
         try self.faces.put(self.gpa, .{ .family = try a.dupe(u8, lower), .weight = weight, .style = style }, face);
         return face;
     }
@@ -239,7 +244,11 @@ pub const Fonts = struct {
         // CSS font matching: oblique tries oblique faces, then italic ones, and only then a
         // synthesised slant (DirectWrite synthesises before taking an italic face).
         if (style == .oblique and font.simulations() & 2 != 0) {
-            const italic = try fam.firstMatchingFont(weight, dw.FONT_STRETCH_NORMAL, dw.FONT_STYLE_ITALIC);
+            const italic = fam.firstMatchingFont(weight, dw.FONT_STRETCH_NORMAL, dw.FONT_STYLE_ITALIC) catch |e| {
+                // Release `font` if looking up the italic fallback fails.
+                win.release(font);
+                return e;
+            };
             if (italic.style() == dw.FONT_STYLE_ITALIC and italic.simulations() & 2 == 0) {
                 win.release(font);
                 font = italic;
@@ -299,8 +308,22 @@ pub const Fonts = struct {
         defer ReleaseSRWLockExclusive(&self.lock);
         if (self.static_faces.contains(@intFromPtr(base))) return base;
         var h = std.hash.Wyhash.init(@intFromPtr(base));
-        h.update(std.mem.asBytes(&auto));
-        h.update(std.mem.sliceAsBytes(axes));
+        // Hash AutoAxes and Axis fields explicitly rather than raw struct bytes so uninitialized
+        // padding in `AutoAxes` (enum/optional) never causes cache misses and IDWriteFontFace5 leaks.
+        const normF32 = struct {
+            fn f(v: f32) u32 {
+                return @bitCast(if (v == 0) @as(f32, 0) else v);
+            }
+        }.f;
+        h.update(std.mem.asBytes(&normF32(auto.weight)));
+        h.update(std.mem.asBytes(&normF32(auto.stretch)));
+        const style_b: u8 = @intFromEnum(auto.style);
+        h.update(&.{ style_b, if (auto.optical_size != null) @as(u8, 1) else 0 });
+        if (auto.optical_size) |os| h.update(std.mem.asBytes(&normF32(os)));
+        for (axes) |ax| {
+            h.update(std.mem.asBytes(&ax.tag));
+            h.update(std.mem.asBytes(&normF32(ax.value)));
+        }
         const key = h.final();
         if (self.variations.get(key)) |f| return f;
         const f5 = win.base.query(dw.FontFace5, base.face) orelse {
@@ -444,13 +467,18 @@ pub const Fonts = struct {
             win.release(font);
             return e;
         };
+        // Keep `probe` alive across the cache lookup so its COM pointer cannot be reused mid-check.
+        defer win.release(probe);
         const key = @intFromPtr(probe);
-        win.release(probe); // DirectWrite caches faces: the key stays valid while we hold one
         if (self.fallback_faces.get(key)) |f| {
             win.release(font);
             return f;
         }
         const f = try self.makeFace(font);
+        errdefer {
+            win.release(f.face);
+            win.release(f.font);
+        }
         try self.fallback_faces.put(self.gpa, key, f);
         return f;
     }

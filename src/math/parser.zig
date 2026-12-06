@@ -57,7 +57,7 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, options: Options) Err
     return root;
 }
 
-const Stop = enum { eof, rbrace, endgroup, right, end_env, dollar, rparen_math, of_kw, over_kw };
+const Stop = enum { eof, rbrace, rbrace_peek, endgroup, right, end_env, dollar, rparen_math, of_kw, over_kw };
 
 const Parser = struct {
     arena: std.mem.Allocator,
@@ -188,7 +188,7 @@ const Parser = struct {
             if (t.kind == .eof) {
                 if (stop == .eof) break;
                 const expected: []const u8 = switch (stop) {
-                    .rbrace => "'}'",
+                    .rbrace, .rbrace_peek => "'}'",
                     .endgroup => "\\endgroup",
                     .right => "\\right",
                     .end_env => "\\end",
@@ -205,6 +205,9 @@ const Parser = struct {
                 _ = try self.exp.next(true);
                 break;
             }
+            // `.rbrace_peek` stops at `}` without consuming it so callers like `\substack` can
+            // distinguish an inner `\\` row break from an outer `\\` following `}`.
+            if (stop == .rbrace_peek and (t.kind == .rbrace or t.isCmd("egroup"))) break;
             if (stop == .endgroup and t.isCmd("endgroup")) {
                 _ = try self.exp.next(true);
                 break;
@@ -312,6 +315,9 @@ const Parser = struct {
             // Scoped `\color{...}` wraps the rest of the current group.
             if (t.isCmd("color")) {
                 _ = try self.exp.next(true);
+                // Enforce nesting depth limit so repeated `\color{red}\color{red}...` cannot overflow the stack.
+                try self.enter(t.loc);
+                defer self.leave();
                 const col = try self.parseColorArg(t.loc);
                 const rest = try self.parseList(stop, allow_row_break, row_tag, row_tag_starred, row_suppress);
                 const wrapped = Node{ .color = .{ .color = col, .body = try self.allocNode(rest) } };
@@ -1353,20 +1359,29 @@ const Parser = struct {
         };
         if (!non_space) return null;
 
+        try self.enter(loc);
+        defer self.leave();
         try toks.append(self.arena, .{ .kind = .eof, .loc = loc });
-        var sub_exp = try macros.Expander.init(self.arena, toks.items, self.opts.macros, .{ .diagnostics = self.opts.diagnostics });
+        var sub_exp = try macros.Expander.init(self.arena, toks.items, self.opts.macros, .{
+            .diagnostics = self.opts.diagnostics,
+            .max_expansions = self.exp.max_expansions,
+            .max_stack = self.exp.max_stack,
+        });
+        // Share the parent macro expansion counter so `\xrightarrow[...]` cannot bypass `max_expansions`.
+        sub_exp.expansions = self.exp.expansions;
         sub_exp.locals = try self.exp.locals.clone(self.arena);
         var sub_p: Parser = .{
             .arena = self.arena,
             .exp = sub_exp,
             .opts = self.opts,
-            .depth = self.depth + 1,
+            .depth = self.depth,
             .nodes = self.nodes,
             .font = self.font,
             .custom_colors = self.custom_colors,
         };
         const res = try sub_p.parseList(.eof, false, null, null, null);
         self.nodes = sub_p.nodes;
+        self.exp.expansions = sub_p.exp.expansions;
         return self.allocNode(res);
     }
 
@@ -1527,7 +1542,8 @@ const Parser = struct {
     fn parseSubstack(self: *Parser, loc: diag.Location) Error!Node {
         var rows: std.ArrayList(ast.Row) = .empty;
         while (true) {
-            const cell = try self.parseList(.rbrace, true, null, null, null);
+            // Stop without consuming `}` so a `\\` outside `\substack{...}` is never mistaken for an inner row break.
+            const cell = try self.parseList(.rbrace_peek, true, null, null, null);
             const t = try self.exp.peek(true);
             if (t.isCmd("\\") or t.isCmd("cr")) {
                 _ = try self.exp.next(true);
@@ -1536,6 +1552,7 @@ const Parser = struct {
                 try rows.append(self.arena, .{ .cells = cells, .extra_gap_em = extra });
                 continue;
             }
+            if (t.kind == .rbrace or t.isCmd("egroup")) _ = try self.exp.next(true);
             const cells = try self.arena.dupe(*const Node, &.{try self.allocNode(cell)});
             try rows.append(self.arena, .{ .cells = cells });
             break;
@@ -1591,6 +1608,9 @@ const Parser = struct {
     }
 
     fn parseTextGroup(self: *Parser, open_loc: diag.Location, literal_dashes: bool) Error![]const ast.TextItem {
+        // Enforce nesting depth limit so deeply nested `\text{{{...}}}` / `\textbf{\textbf{...}}` cannot overflow the stack.
+        try self.enter(open_loc);
+        defer self.leave();
         var items: std.ArrayList(ast.TextItem) = .empty;
         var buf: std.ArrayList(u8) = .empty;
         var cur_style: ?ast.TextStyle = null;
@@ -1789,17 +1809,28 @@ const Parser = struct {
             if (depth == 0 and t.isChar(']')) break;
             try toks.append(self.arena, t);
         }
+        try self.enter(loc);
+        defer self.leave();
         try toks.append(self.arena, .{ .kind = .eof, .loc = loc });
+        var sub_exp = try macros.Expander.init(self.arena, toks.items, self.opts.macros, .{
+            .diagnostics = self.opts.diagnostics,
+            .max_expansions = self.exp.max_expansions,
+            .max_stack = self.exp.max_stack,
+        });
+        // Share the parent macro expansion counter so `\sqrt[...]` cannot bypass `max_expansions`.
+        sub_exp.expansions = self.exp.expansions;
+        sub_exp.locals = try self.exp.locals.clone(self.arena);
         var sub_p: Parser = .{
             .arena = self.arena,
-            .exp = try macros.Expander.init(self.arena, toks.items, self.opts.macros, .{ .diagnostics = self.opts.diagnostics }),
+            .exp = sub_exp,
             .opts = self.opts,
-            .depth = self.depth + 1,
+            .depth = self.depth,
             .nodes = self.nodes,
             .font = self.font,
         };
         const res = try sub_p.parseList(.eof, false, null, null, null);
         self.nodes = sub_p.nodes;
+        self.exp.expansions = sub_p.exp.expansions;
         return self.allocNode(res);
     }
 
@@ -1846,7 +1877,8 @@ const Parser = struct {
     fn parseDelimiter(self: *Parser, loc: diag.Location) Error!u21 {
         const t = try self.exp.next(true);
         if (t.kind == .char or t.kind == .command) {
-            if (sym.delimiterCodepoint(t.text)) |cp| return cp;
+            // Pass `t.kind == .command` so `\|` resolves to U+2016 double bar `‖` rather than single `|`.
+            if (sym.delimiterTokenCodepoint(t.kind == .command, t.text)) |cp| return cp;
         }
         diag.report(self.opts.diagnostics, .syntax, loc, "expected delimiter, got '{s}'", .{t.text});
         return error.SyntaxError;
@@ -1858,7 +1890,7 @@ const Parser = struct {
             const toks = try self.exp.readBraceGroup();
             for (toks) |x| {
                 if (x.kind == .space) continue;
-                if (sym.delimiterCodepoint(x.text)) |cp| return cp;
+                if (sym.delimiterTokenCodepoint(x.kind == .command, x.text)) |cp| return cp;
                 diag.report(self.opts.diagnostics, .syntax, x.loc, "invalid delimiter '{s}'", .{x.text});
                 return error.SyntaxError;
             }
@@ -1879,10 +1911,15 @@ const Parser = struct {
         const s = try self.readBareDimension(loc);
         const trimmed = std.mem.trim(u8, s, " \t");
         if (trimmed.len >= 2 and std.ascii.eqlIgnoreCase(trimmed[trimmed.len - 2 ..], "mu")) {
-            return std.fmt.parseFloat(f32, std.mem.trim(u8, trimmed[0 .. trimmed.len - 2], " \t")) catch {
+            const v = std.fmt.parseFloat(f32, std.mem.trim(u8, trimmed[0 .. trimmed.len - 2], " \t")) catch {
                 diag.report(self.opts.diagnostics, .invalid_value, loc, "invalid mu dimension '{s}'", .{s});
                 return error.SyntaxError;
             };
+            if (!std.math.isFinite(v)) {
+                diag.report(self.opts.diagnostics, .invalid_value, loc, "non-finite mu dimension '{s}'", .{s});
+                return error.SyntaxError;
+            }
+            return v;
         }
         if (parseDimStrEm(trimmed)) |em| return em * 18.0;
         diag.report(self.opts.diagnostics, .invalid_value, loc, "invalid mu dimension '{s}'", .{s});
@@ -2335,6 +2372,8 @@ pub fn parseDimStrEm(raw: []const u8) ?f32 {
     const unit = core[core.len - 2 ..];
     const num_s = std.mem.trim(u8, core[0 .. core.len - 2], " \t");
     const v = std.fmt.parseFloat(f32, num_s) catch return null;
+    // Reject NaN/Inf (e.g. `\hspace{nanem}`) before they propagate into layout dimensions.
+    if (!std.math.isFinite(v)) return null;
     if (std.ascii.eqlIgnoreCase(unit, "em")) return v;
     if (std.ascii.eqlIgnoreCase(unit, "ex")) return v * 0.431;
     if (std.ascii.eqlIgnoreCase(unit, "mu")) return v / 18.0;
@@ -2381,4 +2420,52 @@ test "parse fractions, scripts, environments, and strict errors" {
     _ = try parse(arena.allocator(), "\\definecolor{myorange}{rgb}{1,0.65,0.4}\\color{myorange}x", .{ .diagnostics = &d });
     try std.testing.expectEqual(0, d.count());
     try std.testing.expectError(error.SyntaxError, parse(arena.allocator(), "{\\definecolor{scoped}{RGB}{10,20,30}\\color{scoped}a} \\color{scoped}b", .{ .diagnostics = &d }));
+}
+
+test "Batch D: double-bar delimiters, substack outer row breaks, depth limits, non-finite dims, macro limits" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: diag.Diagnostics = .init(gpa);
+    defer d.deinit();
+
+    // 1. `\left\|` resolves to U+2016 double bar `‖`, while `\left|` stays single bar `|`.
+    const dbl = try parse(a, "\\left\\| x \\right\\|", .{ .diagnostics = &d });
+    try std.testing.expectEqual(@as(usize, 0), d.count());
+    try std.testing.expect(dbl.* == .group and dbl.group.items.len == 1 and dbl.group.items[0] == .delimited);
+    try std.testing.expectEqual(@as(u21, 0x2016), dbl.group.items[0].delimited.left);
+    try std.testing.expectEqual(@as(u21, 0x2016), dbl.group.items[0].delimited.right);
+
+    const sng = try parse(a, "\\left| x \\right|", .{ .diagnostics = &d });
+    try std.testing.expect(sng.* == .group and sng.group.items.len == 1 and sng.group.items[0] == .delimited);
+    try std.testing.expectEqual(@as(u21, '|'), sng.group.items[0].delimited.left);
+
+    // 2. `\substack{a \\ b}` inside an outer `align` does not swallow the outer `\\`.
+    const sub_node = try parse(a, "\\begin{align} \\sum_{\\substack{a \\\\ b}} x \\\\ y \\end{align}", .{ .diagnostics = &d });
+    try std.testing.expectEqual(@as(usize, 0), d.count());
+    const arr_node = if (sub_node.* == .group and sub_node.group.items.len == 1) &sub_node.group.items[0] else sub_node;
+    try std.testing.expect(arr_node.* == .array);
+    try std.testing.expectEqual(@as(usize, 2), arr_node.array.rows.len);
+
+    // 3. Repeated `\color` and deeply nested `\text{{{...}}}` enforce max_depth without stack overflow.
+    var color_src: std.ArrayList(u8) = .empty;
+    for (0..80) |_| try color_src.appendSlice(a, "\\color{red}");
+    try color_src.appendSlice(a, "x");
+    try std.testing.expectError(error.LimitExceeded, parse(a, color_src.items, .{ .limits = .{ .max_depth = 32 } }));
+
+    var text_src: std.ArrayList(u8) = .empty;
+    try text_src.appendSlice(a, "\\text{");
+    for (0..60) |_| try text_src.append(a, '{');
+    try text_src.append(a, 'a');
+    for (0..60) |_| try text_src.append(a, '}');
+    try text_src.append(a, '}');
+    try std.testing.expectError(error.LimitExceeded, parse(a, text_src.items, .{ .limits = .{ .max_depth = 32 } }));
+
+    // 4. Non-finite dimensions (`\hspace{nanem}`, `\mskip infmu`) are rejected cleanly.
+    try std.testing.expectError(error.SyntaxError, parse(a, "\\hspace{nanem}", .{}));
+    try std.testing.expectError(error.SyntaxError, parse(a, "\\mskip infmu", .{}));
+
+    // 5. Exponential macro bomb hits LimitExceeded cleanly without unbounded allocation.
+    try std.testing.expectError(error.LimitExceeded, parse(a, "\\def\\a#1{#1#1}\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{\\a{x}}}}}}}}}}}}}}}}", .{}));
 }

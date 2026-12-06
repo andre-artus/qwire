@@ -206,11 +206,19 @@ const State = struct {
 
     /// Whether blended content and backdrop filters get their backdrop (not in draft).
     fn needsBackdrop(s: *const State, from: usize, to: usize) bool {
-        return s.opts.quality == .normal and hasDirectBlend(s.d, s.cmds, from, to);
+        return s.opts.quality == .normal and hasDirectBlend(s, from, to);
     }
 
     /// Whether to apply the filter, or draw its content as it is (draft, or over a limit).
     fn filterAllowed(s: *const State, fg: dr.Command.FilterGroup) bool {
+        return s.filterAllowedInner(fg, true);
+    }
+
+    fn filterAllowedQuiet(s: *const State, fg: dr.Command.FilterGroup) bool {
+        return s.filterAllowedInner(fg, false);
+    }
+
+    fn filterAllowedInner(s: *const State, fg: dr.Command.FilterGroup, report: bool) bool {
         if (s.opts.quality == .draft) return false;
         const lim = s.opts.limits;
         if (lim.max_filter_area_px == 0 and lim.max_blur_radius_px == 0) return true;
@@ -219,7 +227,7 @@ const State = struct {
         if (lim.max_filter_area_px > 0) {
             const area = @as(f64, f.region.w * k) * @as(f64, f.region.h * k);
             if (area > lim.max_filter_area_px) {
-                diag.reportFallback(s.opts.diagnostics, .limit, .unknown, "filter region of {d:.0} device pixels is over the limit of {d:.0}", .{ area, lim.max_filter_area_px }, "drawn without the filter", .{});
+                if (report) diag.reportFallback(s.opts.diagnostics, .limit, .unknown, "filter region of {d:.0} device pixels is over the limit of {d:.0}", .{ area, lim.max_filter_area_px }, "drawn without the filter", .{});
                 return false;
             }
         }
@@ -230,7 +238,7 @@ const State = struct {
                 else => continue,
             } * k;
             if (r > lim.max_blur_radius_px) {
-                diag.reportFallback(s.opts.diagnostics, .limit, .unknown, "filter radius of {d:.1} device pixels is over the limit of {d:.1}", .{ r, lim.max_blur_radius_px }, "drawn without the filter", .{});
+                if (report) diag.reportFallback(s.opts.diagnostics, .limit, .unknown, "filter radius of {d:.1} device pixels is over the limit of {d:.1}", .{ r, lim.max_blur_radius_px }, "drawn without the filter", .{});
                 return false;
             }
         };
@@ -305,18 +313,27 @@ const State = struct {
         errdefer if (acc) |a| win.release(a);
         for (c.items) |item| {
             var geo = try s.factory.createTransformedGeometry(try s.path(item.path), toD2D(item.transform));
+            var geo_owned = true;
+            // Release `geo` if intersecting with `item.clip` or unioning with `acc` fails.
+            errdefer if (geo_owned) win.release(geo);
             if (item.clip) |ci| {
                 const own = try s.factory.createTransformedGeometry(try s.clip(ci), toD2D(item.clip_transform));
                 defer win.release(own);
                 const whole = geo;
-                defer win.release(whole);
-                geo = try combine(s.factory, whole, own, d2d.COMBINE_MODE_INTERSECT);
+                const intersected = try combine(s.factory, whole, own, d2d.COMBINE_MODE_INTERSECT);
+                win.release(whole);
+                geo = intersected;
             }
             if (acc) |a| {
-                defer win.release(a);
-                defer win.release(geo);
-                acc = try combine(s.factory, a, geo, d2d.COMBINE_MODE_UNION);
-            } else acc = geo;
+                const merged = try combine(s.factory, a, geo, d2d.COMBINE_MODE_UNION);
+                win.release(a);
+                win.release(geo);
+                geo_owned = false;
+                acc = merged;
+            } else {
+                geo_owned = false;
+                acc = geo;
+            }
         }
         if (acc == null) acc = try emptyGeometry(s.factory); // no items: clips everything
         if (c.parent) |parent| {
@@ -416,7 +433,11 @@ const State = struct {
         defer s.gpa.free(pixels);
         for (0..ph) |j| for (0..pw) |i| {
             const dp: g.Point = .{ .x = x0 + (@as(f32, @floatFromInt(i)) + 0.5) * step, .y = y0 + (@as(f32, @floatFromInt(j)) + 0.5) * step };
-            const c: [4]u8 = if (conicalT(gr, inv.apply(dp))) |t| lut[@intFromFloat(@round(spreadT(gr.spread, t) * (lut_size - 1)))] else .{ 0, 0, 0, 0 };
+            // Clamp spreadT to [0, 1] and reject non-finite values so `@intFromFloat` cannot panic on NaN/Inf.
+            const c: [4]u8 = if (conicalT(gr, inv.apply(dp))) |t| blk: {
+                const u = std.math.clamp(spreadT(gr.spread, t), 0, 1);
+                break :blk lut[@intFromFloat(@round(u * (lut_size - 1)))];
+            } else .{ 0, 0, 0, 0 };
             @memcpy(pixels[(j * pw + i) * 4 ..][0..4], &c);
         };
         const bmp = try s.dc.createBitmapFrom(.{ .width = pw, .height = ph }, pixels, pw * 4);
@@ -498,22 +519,24 @@ fn conicalT(gr: dr.Gradient, p: g.Point) ?f32 {
     if (@abs(a) < 1e-9) {
         if (@abs(b) < 1e-12) return null;
         const t = c / (2 * b);
-        return if (gr.fr + t * dr_ >= 0) t else null;
+        return if (std.math.isFinite(t) and gr.fr + t * dr_ >= 0) t else null;
     }
     const disc = b * b - a * c;
-    if (disc < 0) return null;
+    if (!std.math.isFinite(disc) or disc < 0) return null;
     const sq = @sqrt(disc);
     const t1 = (b + sq) / a;
     const t2 = (b - sq) / a;
     const hi = @max(t1, t2);
     const lo = @min(t1, t2);
-    if (gr.fr + hi * dr_ >= 0) return hi;
-    if (gr.fr + lo * dr_ >= 0) return lo;
+    if (std.math.isFinite(hi) and gr.fr + hi * dr_ >= 0) return hi;
+    if (std.math.isFinite(lo) and gr.fr + lo * dr_ >= 0) return lo;
     return null;
 }
 
 fn spreadT(spread: dr.Spread, t: f32) f32 {
-    return switch (spread) {
+    // Guard non-finite `t` so `@floor(inf)` cannot produce NaN in `.repeat`/`.reflect`.
+    if (!std.math.isFinite(t)) return 0;
+    const res = switch (spread) {
         .pad => std.math.clamp(t, 0, 1),
         .repeat => t - @floor(t),
         .reflect => blk: {
@@ -521,6 +544,7 @@ fn spreadT(spread: dr.Spread, t: f32) f32 {
             break :blk if (m > 1) 2 - m else m;
         },
     };
+    return if (std.math.isFinite(res)) std.math.clamp(res, 0, 1) else 0;
 }
 
 const lut_size = 1024;
@@ -760,9 +784,12 @@ fn runFilter(s: *State, rec: *d2d.DeviceContext, fg: dr.Command.FilterGroup, fro
     var run: FilterRun = .{ .output = undefined, .rest = rest, .graph = .{ .dc = s.dc, .gpa = s.gpa, .m = fs }, .gpa = s.gpa };
     errdefer run.deinit();
     const flt = &s.d.filters.items[fg.filter];
-    // The content, in that space.
+    // The content, in that space (release COM list if `run.lists.append` fails with OOM).
     const list = try recordRange(&fsub, rec, from, to, aux, level);
-    try run.lists.append(s.gpa, list);
+    run.lists.append(s.gpa, list) catch |e| {
+        win.release(list);
+        return e;
+    };
     // Drawings in the filtered element's user space: feImage, the paint floods.
     const drawing = struct {
         fn f(st: *State, r: *FilterRun, re: *d2d.DeviceContext, sub0: State, cmds: []const dr.Command, base: g.Matrix, ax: *Aux, lvl: usize) Error!?*d2d.Image {
@@ -771,7 +798,10 @@ fn runFilter(s: *State, rec: *d2d.DeviceContext, fg: dr.Command.FilterGroup, fro
             sub.cmds = cmds;
             sub.base = base;
             const l = try recordRange(&sub, re, 0, cmds.len, ax, lvl);
-            try r.lists.append(st.gpa, l);
+            r.lists.append(st.gpa, l) catch |e| {
+                win.release(l);
+                return e;
+            };
             return l.image();
         }
     }.f;
@@ -788,7 +818,10 @@ fn runFilter(s: *State, rec: *d2d.DeviceContext, fg: dr.Command.FilterGroup, fro
     if (background) |b| if (!std.meta.eql(rest, g.Matrix.identity)) {
         const inv = rest.invert() orelse g.Matrix.identity;
         const l = try recordImages(rec, null, b, inv);
-        try run.lists.append(s.gpa, l);
+        run.lists.append(s.gpa, l) catch |e| {
+            win.release(l);
+            return e;
+        };
         bg = l.image();
     };
     run.output = try run.graph.build(flt, list.image(), .{ .images = &images, .fill = fill, .stroke = stroke, .background = bg });
@@ -842,18 +875,19 @@ fn matchingBlendPop(cmds: []const dr.Command, open: usize) usize {
     return cmds.len;
 }
 
-/// Whether [from, to) has blended content at its own level (not inside a nested group).
 /// Whether [from, to) has content at its own level (not inside a nested group) that needs
-/// the backdrop: blended content, or a filter using BackgroundImage.
-fn hasDirectBlend(d: *const dr.Drawing, cmds: []const dr.Command, from: usize, to: usize) bool {
+/// the backdrop: blended content, or an *allowed* filter using BackgroundImage.
+/// Checking `filterAllowedQuiet` here keeps `playRange` <-> `playBlended` from recursing infinitely
+/// when a backdrop filter is rejected by quality/size limits.
+fn hasDirectBlend(s: *const State, from: usize, to: usize) bool {
     var depth: usize = 0;
-    for (cmds[from..to]) |c| switch (c) {
+    for (s.cmds[from..to]) |c| switch (c) {
         .push_blend => {
             if (depth == 0) return true;
             depth += 1;
         },
         .push_filter => |fg| {
-            if (depth == 0 and d.filters.items[fg.filter].background) return true;
+            if (depth == 0 and s.d.filters.items[fg.filter].background and s.filterAllowedQuiet(fg)) return true;
             depth += 1;
         },
         .push, .push_mask => depth += 1,
@@ -904,9 +938,15 @@ fn playBlended(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error
                 continue;
             };
             const back = try recordOver(s, r, acc, seg, i, aux, level);
-            try lists.append(s.gpa, back);
+            lists.append(s.gpa, back) catch |e| {
+                win.release(back);
+                return e;
+            };
             const src = try recordRange(s, r, i + 1, close, aux, level);
-            try lists.append(s.gpa, src);
+            lists.append(s.gpa, src) catch |e| {
+                win.release(src);
+                return e;
+            };
             acc = try graph.blend(src.image(), back.image(), bl.mode);
         },
         .push_filter => |fg| {
@@ -927,11 +967,21 @@ fn playBlended(s: *State, from: usize, to: usize, aux: *Aux, level: usize) Error
                 continue;
             };
             const back = try recordOver(s, r, acc, seg, i, aux, level);
-            try lists.append(s.gpa, back);
-            try runs.append(s.gpa, try runFilter(s, r, fg, i + 1, close, aux, level, back.image()));
+            lists.append(s.gpa, back) catch |e| {
+                win.release(back);
+                return e;
+            };
+            var fr = try runFilter(s, r, fg, i + 1, close, aux, level, back.image());
+            runs.append(s.gpa, fr) catch |e| {
+                fr.deinit();
+                return e;
+            };
             const run = &runs.items[runs.items.len - 1];
             const both = try recordImages(r, back.image(), run.output, run.rest);
-            try lists.append(s.gpa, both);
+            lists.append(s.gpa, both) catch |e| {
+                win.release(both);
+                return e;
+            };
             acc = both.image();
         },
         .push, .push_mask => depth += 1,

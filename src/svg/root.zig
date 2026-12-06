@@ -142,6 +142,8 @@ pub const RenderOptions = struct {
 /// Parses nothing: builds `doc` and draws it into pixels on a WARP device (tests, CLIs).
 pub fn renderToPixels(gpa: std.mem.Allocator, ctx: *Context, renderer: *draw.Renderer, doc: *const Document, options: RenderOptions) !Pixmap {
     const size = doc.intrinsicSize();
+    // Guard zero/non-finite intrinsic sizes before scaling or `@intFromFloat`.
+    if (!std.math.isFinite(size[0]) or !std.math.isFinite(size[1]) or !(size[0] > 0) or !(size[1] > 0)) return error.LimitExceeded;
     var w: f32 = size[0];
     var h: f32 = size[1];
     if (options.width) |pw| {
@@ -153,6 +155,7 @@ pub fn renderToPixels(gpa: std.mem.Allocator, ctx: *Context, renderer: *draw.Ren
         w = w * fh / h;
         h = fh;
     }
+    if (!std.math.isFinite(w) or !std.math.isFinite(h) or !(w > 0) or !(h > 0) or w > 16384 or h > 16384) return error.LimitExceeded;
     var drawing = try doc.build(gpa, ctx, .{ .theme = options.theme, .viewport = size, .diagnostics = options.diagnostics, .resolver = options.resolver, .outline_text = options.outline_text });
     defer drawing.deinit();
     const pw: u32 = @intFromFloat(@max(1, @ceil(w)));

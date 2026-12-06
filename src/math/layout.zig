@@ -954,6 +954,8 @@ pub const Engine = struct {
 
         const sz = self.emSize(style);
         const sc = self.math_face.scale(sz);
+        // Guard zero/non-positive font scale so `target / sc` cannot produce Inf/NaN.
+        if (!(sc > 0)) return self.mathGlyphBox(base_gid, style);
         const target_du = target / sc;
 
         var vbuf: [32]mt_mod.Variant = undefined;
@@ -1001,6 +1003,8 @@ pub const Engine = struct {
 
         const sz = self.emSize(style);
         const sc = self.math_face.scale(sz);
+        // Guard zero/non-positive font scale so `target / sc` cannot produce Inf/NaN.
+        if (!(sc > 0)) return self.mathGlyphBox(base_gid, style);
         const target_du = target / sc;
 
         var vbuf: [32]mt_mod.Variant = undefined;

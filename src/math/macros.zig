@@ -250,15 +250,24 @@ pub const Expander = struct {
             args[arg_idx] = try self.readMacroArg(call_loc);
         }
 
-        // Substitute `#1`..`#9` into body.
+        // Substitute `#1`..`#9` into body while enforcing `max_stack` incrementally so exponential
+        // macro bombs cannot allocate unbounded memory before `pushTokens` checks the limit.
         var expanded: std.ArrayList(Token) = .empty;
         for (m.body) |bt| {
             if (bt.kind == .param) {
                 const idx = bt.cp - 1;
                 if (idx < m.num_args) {
+                    if (self.stack.items.len + expanded.items.len + args[idx].len > self.max_stack) {
+                        diag.report(self.diagnostics, .limit, call_loc, "macro token stack limit ({d}) exceeded", .{self.max_stack});
+                        return error.LimitExceeded;
+                    }
                     for (args[idx]) |at| try expanded.append(self.arena, at);
                 }
             } else {
+                if (self.stack.items.len + expanded.items.len + 1 > self.max_stack) {
+                    diag.report(self.diagnostics, .limit, call_loc, "macro token stack limit ({d}) exceeded", .{self.max_stack});
+                    return error.LimitExceeded;
+                }
                 var copy = bt;
                 copy.loc = call_loc;
                 try expanded.append(self.arena, copy);
