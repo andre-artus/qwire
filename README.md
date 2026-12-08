@@ -98,6 +98,20 @@ try renderer.renderInto(&drawing, pixels, tw * 4, tw, th, m, .{ .draw = .{
 | `svg` | XML → document → cascade → `Drawing` |
 | `math` | LaTeX-subset math typesetter (lexer, macros, parser, TeX + OpenType `MATH` layout → `Drawing`) |
 
+## Building
+
+Prerequisites:
+- [Zig 0.17.1](https://ziglang.org/download/) on Windows 10+ — no external dependencies and no `libc` (links only standard Windows system DLLs)
+
+```powershell
+git clone https://github.com/andre-artus/qwire.git
+cd qwire
+
+zig build                                        # builds zig-out/bin/qwire.exe and qwire-math.exe
+zig build unit                                   # unit tests of every module
+zig build test                                   # unit tests + approved-baseline regressions (SVG + math)
+```
+
 ## Tools
 
 ```powershell
